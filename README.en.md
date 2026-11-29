@@ -5,18 +5,18 @@
 [![CI](https://github.com/nova-fable/stat-bar/actions/workflows/ci.yml/badge.svg)](https://github.com/nova-fable/stat-bar/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A macOS menu bar system monitor. CPU, memory and network speed stay in the menu bar; click to open a panel with live data and per-process details.
+A desktop-resident system monitor. CPU, memory and network speed live in the macOS menu bar / Windows system tray; click to open a panel with live data and details.
 
 ## Features
 
-- **Menu bar**: a compact combined icon showing CPU and network speed in real time
+- **Menu bar / tray**: a compact combined icon showing the CPU trend and memory usage in real time (network speed goes into the tooltip on Windows)
 - **Panel**: CPU, memory, network and disk cards. Click one to open its detail view (large trend charts, memory breakdown, per-process and per-interface details)
 - **Settings**: theme (follow system / light / dark), language (follow system / 中文 / English), panel base color and opacity, all persisted
 - **Low footprint**: the main view never enumerates processes; process and network details are only sampled while a detail view is open
 
 ## Technical approach
 
-objc2 / AppKit owns the persistent menu bar item; GPUI (through gpui-kit) renders the panel that pops up on click. Both run in the same process: GPUI drives the main loop, the status item is created in its run callback, and clicks are bridged to GPUI through async-channel, so the app does not poll while idle.
+The UI is rendered with GPUI (through gpui-kit) and reused across platforms; the resident icon and system sampling are platform-specific: macOS uses the objc2 / AppKit status item plus host_statistics64 / IOKit / nettop, while Windows uses the tray-icon crate plus GetSystemTimes / GetPerformanceInfo / PDH / IO_COUNTERS. Both paths run in one process: GPUI drives the main loop, the resident icon is created in its run callback, and clicks are bridged to GPUI through async-channel, so the app does not poll while idle.
 
 Measured in release builds (vmmap Physical footprint):
 
@@ -27,11 +27,15 @@ Measured in release builds (vmmap Physical footprint):
 
 ## Installation
 
-Download the latest `StatBar-vX.Y.Z-macos-arm64.dmg` from [Releases](https://github.com/nova-fable/stat-bar/releases), open it and drag StatBar into Applications.
+**macOS**: Download the latest `StatBar-vX.Y.Z-macos-arm64.dmg` from [Releases](https://github.com/nova-fable/stat-bar/releases), open it and drag StatBar into Applications.
 
 The current build is only ad-hoc signed and not notarized by Apple, so macOS will say it cannot verify the developer the first time you open it. Right-click StatBar in Finder and choose "Open". If it is still blocked, go to System Settings → Privacy & Security and click "Open Anyway".
 
+**Windows**: No installer yet — build from source (see below).
+
 ## Requirements
+
+**macOS**
 
 - macOS 27+ on Apple Silicon (aarch64)
 - Rust toolchain (stable)
@@ -42,13 +46,18 @@ The current build is only ad-hoc signed and not notarized by Apple, so macOS wil
   xcodebuild -downloadComponent MetalToolchain
   ```
 
+**Windows**
+
+- Windows 10 1809+ (acrylic blur floor) / Windows 11
+- Rust toolchain (stable)
+
 ## Build and run
 
 ```sh
 cargo run --release
 ```
 
-Left-click the menu bar icon to open or close the panel.
+On macOS, left-click the menu bar icon to open or close the panel. On Windows, left-click the tray icon; the right-click menu can show the panel or quit (the icon starts in the tray overflow area — pin it from taskbar settings if you want it always visible).
 
 To build the `.app` and the DMG (put the icon and background art in `assets/` first):
 
@@ -71,15 +80,19 @@ Debug flags (launch straight into a view, handy during development):
 
 ```text
 src/
-├── main.rs          entry point (app, theme, language, status item, click bridge, debug flags)
-├── app.rs           panel window lifecycle: open / position / resize per view / dismiss on blur
-├── status_item.rs   menu bar item: combined icon (CoreGraphics + CoreText), click bridge, sampling timer
-├── sampler.rs       system sampling and detail publishing (snapshot / history / memory breakdown / processes / interfaces / disk)
-├── i18n.rs          UI localization: Chinese / English, follows the system language by default
-├── prefs.rs         persisted settings (base color / opacity / theme / language, stored in NSUserDefaults)
-├── fmt.rs           number formatting
-├── icons.rs         app icon extraction for process details
-└── ui/              panel views: home, resource details, settings, theme modes
+├── main.rs              entry point (app, theme, language, resident icon, click bridge, debug flags)
+├── platform.rs          small platform facade: OS version string / open link / native stack info
+├── app.rs               panel window lifecycle: open / position / resize per view / dismiss on blur
+├── status_item.rs       [macOS only] menu bar item: combined icon (CoreGraphics + CoreText), click bridge, sampling timer
+├── tray.rs              [Windows only] tray icon: software-rendered icon, click and menu bridge
+├── sampler.rs           sampling orchestration and data model (snapshot / history / detail publishing)
+├── sampler/mac_metrics.rs   [macOS only] host_statistics64 / IOKit / proc_pid_rusage / nettop
+├── sampler/win_metrics.rs   [Windows only] GetSystemTimes / GetPerformanceInfo / PDH / IO_COUNTERS
+├── i18n.rs              UI localization: Chinese / English, follows the system language by default
+├── prefs.rs             persisted settings (macOS NSUserDefaults / Windows key-value file under %APPDATA%)
+├── fmt.rs               number formatting
+├── icons.rs             app icon extraction for process details
+└── ui/                  panel views: home, resource details, settings, theme modes (shared across platforms)
 ```
 
 `scripts/` contains the packaging scripts (`bundle.sh` builds the `.app`, `make-dmg.sh` builds the DMG). `assets/` holds the app icon and the DMG background.
@@ -91,7 +104,8 @@ Issues and pull requests are welcome. Development conventions, code layering and
 ## Roadmap
 
 - Package the `.app` with `LSUIElement`, launch at login via SMAppService, signing and notarized distribution
-- Polish: open on mouse-down, a right-click menu, a mini chart in the menu bar
+- Windows packaging (exe / installer) and launch at login
+- Polish: open on mouse-down, a richer mini chart in the menu bar
 
 ## License
 

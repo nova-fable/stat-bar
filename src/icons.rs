@@ -1,30 +1,36 @@
-//! 进程应用图标提取：NSWorkspace 图标 → CGImage → RGBA → gpui RenderImage。
-//! 按 pid 缓存，仅在主线程调用（NSWorkspace/NSImage 要求）。
+//! 进程应用图标提取：macOS 经 NSWorkspace（.app 包图标），Windows 经
+//! SHGetFileInfo（exe 关联图标 → HICON → GetDIBits 解出 RGBA）。
+//! 按 pid 缓存，仅在主线程调用。
 
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::RenderImage;
+
+#[cfg(target_os = "macos")]
+use std::ffi::c_void;
+#[cfg(target_os = "macos")]
 use objc2::rc::Retained;
+#[cfg(target_os = "macos")]
 use objc2_app_kit::{NSImage, NSWorkspace};
-use objc2_core_graphics::{CGColorSpace, CGContext, CGLineCap};
+#[cfg(target_os = "macos")]
+use objc2_core_graphics::{CGColorSpace, CGLineCap, CGContext};
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
-fn path_str(p: &std::path::Path) -> String {
-    p.to_string_lossy().into_owned()
-}
+#[cfg(target_os = "macos")]
+use crate::status_item::cg_shim;
+
 use image::{Frame as ImageFrame, RgbaImage};
 use smallvec::smallvec;
-
-use crate::status_item::cg_shim;
 
 /// 图标缓存：pid → 图标（None 表示提取失败，避免反复尝试）
 static ICON_CACHE: std::sync::LazyLock<Mutex<HashMap<u32, Option<Arc<RenderImage>>>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
-const ICON_PX: usize = 64; // 32pt @2x
+#[cfg(target_os = "macos")]
+const ICON_PX: usize = 64; // 32pt @2x（Windows 侧按实际提取尺寸入库）
 
 /// 取进程图标（缓存命中直接返回）
 pub fn app_icon(pid: u32, exe: Option<&PathBuf>) -> Option<Arc<RenderImage>> {
@@ -41,22 +47,20 @@ pub fn app_icon(pid: u32, exe: Option<&PathBuf>) -> Option<Arc<RenderImage>> {
     icon
 }
 
-/// 从可执行文件路径向上找最外层 .app 包
-/// （Electron 应用的 helper 嵌在嵌套 .app 里，取外层主应用包才是用户认识的彩色 logo）
-fn app_bundle_of(exe: &PathBuf) -> Option<PathBuf> {
-    let mut found: Option<PathBuf> = None;
-    for anc in exe.ancestors() {
-        if anc
-            .to_string_lossy()
-            .to_lowercase()
-            .ends_with(".app")
-        {
-            found = Some(anc.to_path_buf()); // 持续覆盖 → 最外层
-        }
-    }
-    found
+/// RGBA 缓冲 → RenderImage
+fn to_render_image(w: u32, h: u32, buf: Vec<u8>) -> Option<Arc<RenderImage>> {
+    let rgba = RgbaImage::from_raw(w, h, buf)?;
+    Some(Arc::new(RenderImage::new(smallvec![ImageFrame::new(rgba)])))
 }
 
+// ---------- macOS：NSWorkspace 图标 → CGImage → RGBA ----------
+
+#[cfg(target_os = "macos")]
+fn path_str(p: &std::path::Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+#[cfg(target_os = "macos")]
 fn extract(pid: u32, exe: Option<&PathBuf>) -> Option<Arc<RenderImage>> {
     let _ = pid;
     let _mtm = objc2::MainThreadMarker::new()?;
@@ -120,12 +124,28 @@ fn extract(pid: u32, exe: Option<&PathBuf>) -> Option<Arc<RenderImage>> {
             }
         }
 
-        let rgba = RgbaImage::from_raw(w as u32, h as u32, buf)?;
-        let frame = ImageFrame::new(rgba);
-        Some(Arc::new(RenderImage::new(smallvec![frame])))
+        to_render_image(w as u32, h as u32, buf)
     }
 }
 
+/// 从可执行文件路径向上找最外层 .app 包
+/// （Electron 应用的 helper 嵌在嵌套 .app 里，取外层主应用包才是用户认识的彩色 logo）
+#[cfg(target_os = "macos")]
+fn app_bundle_of(exe: &PathBuf) -> Option<PathBuf> {
+    let mut found: Option<PathBuf> = None;
+    for anc in exe.ancestors() {
+        if anc
+            .to_string_lossy()
+            .to_lowercase()
+            .ends_with(".app")
+        {
+            found = Some(anc.to_path_buf()); // 持续覆盖 → 最外层
+        }
+    }
+    found
+}
+
+#[cfg(target_os = "macos")]
 fn ns_rect_default() -> NSRect {
     NSRect {
         origin: NSPoint { x: 0.0, y: 0.0 },
@@ -134,4 +154,127 @@ fn ns_rect_default() -> NSRect {
             height: 0.0,
         },
     }
+}
+
+// ---------- Windows：SHGetFileInfo → HICON → GetDIBits → RGBA ----------
+
+#[cfg(target_os = "windows")]
+fn extract(pid: u32, exe: Option<&PathBuf>) -> Option<Arc<RenderImage>> {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows::core::PCWSTR;
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    };
+    use windows::Win32::UI::Shell::{
+        SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
+
+    let _ = pid;
+    let exe = exe?;
+    let wide: Vec<u16> = exe
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // SAFETY: 主线程调用；缓冲区与路径指针在调用期间存活
+    let (hicon, ok) = unsafe {
+        let mut shfi = SHFILEINFOW::default();
+        let ok = SHGetFileInfoW(
+            PCWSTR::from_raw(wide.as_ptr()),
+            Default::default(),
+            Some(&mut shfi),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        );
+        (shfi.hIcon, ok)
+    };
+    if ok == 0 || hicon.is_invalid() {
+        return None;
+    }
+
+    let result = (|| {
+        // SAFETY: hicon 刚由 SHGetFileInfo 返回；句柄在闭包内存活
+        unsafe {
+            let mut ii = std::mem::zeroed::<ICONINFO>();
+            if GetIconInfo(hicon, &mut ii).is_err() {
+                return None;
+            }
+            let (hbm_color, hbm_mask) = (ii.hbmColor, ii.hbmMask);
+
+            // 位图尺寸与位深
+            let mut bmp = std::mem::zeroed::<BITMAP>();
+            let mut w = 0i32;
+            let mut h = 0i32;
+            let mut bpp = 0u16;
+            if GetObjectW(
+                hbm_color.into(),
+                std::mem::size_of::<BITMAP>() as i32,
+                Some(&mut bmp as *mut BITMAP as *mut core::ffi::c_void),
+            ) != 0
+            {
+                w = bmp.bmWidth;
+                h = bmp.bmHeight;
+                bpp = bmp.bmBitsPixel;
+            }
+            if w <= 0 || h <= 0 {
+                let _ = DeleteObject(hbm_color.into());
+                let _ = DeleteObject(hbm_mask.into());
+                return None;
+            }
+
+            // GetDIBits 需要一个兼容 DC（取屏幕 DC 亦可）
+            let hdc = CreateCompatibleDC(None);
+            let mut bi = BITMAPINFO::default();
+            bi.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                // 负高度 = 自顶向下行序，免去翻转
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            };
+            let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+            let lines = if bpp == 32 {
+                GetDIBits(
+                    hdc,
+                    hbm_color,
+                    0,
+                    h as u32,
+                    Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                    &mut bi,
+                    DIB_RGB_COLORS,
+                )
+            } else {
+                0
+            };
+            let _ = DeleteDC(hdc);
+            let _ = DeleteObject(hbm_color.into());
+            let _ = DeleteObject(hbm_mask.into());
+            if lines == 0 {
+                return None;
+            }
+
+            // BGRA → RGBA；无 alpha 通道的旧图标（全 0）回退为不透明
+            let opaque = buf.iter().skip(3).step_by(4).all(|&a| a == 0);
+            for px in buf.chunks_exact_mut(4) {
+                px.swap(0, 2);
+                if opaque {
+                    px[3] = 255;
+                }
+            }
+            to_render_image(w as u32, h as u32, buf)
+        }
+    })();
+
+    // SAFETY: 提取结束，销毁图标句柄
+    unsafe {
+        let _ = DestroyIcon(hicon);
+    }
+    result
 }

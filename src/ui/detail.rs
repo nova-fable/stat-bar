@@ -99,12 +99,13 @@ pub fn render(
         }
         Resource::Memory => {
             let total_gb = s.mem_total_gb.max(0.001);
+            let mem_segs = sampler::mem_segments(s);
             root = root
                 .child(
                     card_shell(theme)
                         .child(caption(theme, tr("使用率", "Usage")))
                         .child(super::big_value(theme, format!("{:.0}%", s.mem_pct)))
-                        // 分段堆叠条：联动 / 活跃 / 已压缩 / 实际可用
+                        // 分段堆叠条（分段口径随平台，见 sampler::mem_segments）
                         .child(
                             div()
                                 .flex()
@@ -113,35 +114,20 @@ pub fn render(
                                 .rounded(px(5.))
                                 .overflow_hidden()
                                 .bg(theme.muted)
-                                .child(seg(s.wired_gb, total_gb, rgb(0x3ea6ff)))
-                                .child(seg(s.active_gb, total_gb, rgb(0xff5c5c)))
-                                .child(seg(s.compressed_gb, total_gb, rgb(0xa865db)))
-                                .child(seg(s.avail_gb, total_gb, rgb(0x98989d))),
+                                .children(mem_segs.iter().map(|m| {
+                                    div().h(px(10.)).w(relative(
+                                        ((m.gb / total_gb).clamp(0.0, 1.0)) as f32,
+                                    )).bg(rgb(m.color))
+                                })),
                         )
-                        .child(super::legend_row(
-                            &theme,
-                            rgb(0x3ea6ff).into(),
-                            tr("联动", "Wired"),
-                            format!("{:.2} GB", s.wired_gb),
-                        ))
-                        .child(super::legend_row(
-                            &theme,
-                            rgb(0xff5c5c).into(),
-                            tr("活跃", "Active"),
-                            format!("{:.2} GB", s.active_gb),
-                        ))
-                        .child(super::legend_row(
-                            &theme,
-                            rgb(0xa865db).into(),
-                            tr("已压缩", "Compressed"),
-                            format!("{:.2} GB", s.compressed_gb),
-                        ))
-                        .child(super::legend_row(
-                            &theme,
-                            rgb(0x98989d).into(),
-                            tr("实际可用", "Available"),
-                            format!("{:.2} GB", s.avail_gb),
-                        ))
+                        .children(mem_segs.iter().map(|m| {
+                            super::legend_row(
+                                &theme,
+                                rgb(m.color).into(),
+                                m.label,
+                                format!("{:.2} GB", m.gb),
+                            )
+                        }))
                         .child(super::trend_chart(
                             mem_data,
                             rgb(0x30d158).into(),
@@ -157,6 +143,11 @@ pub fn render(
                 ));
         }
         Resource::Network => {
+            // macOS：每进程速率（nettop）；Windows：无轻量来源，改为网卡级速率
+            #[cfg(target_os = "macos")]
+            let net_list_title = tr("应用网络占用", "Per-app network");
+            #[cfg(target_os = "windows")]
+            let net_list_title = tr("网卡速率", "Network adapters");
             root = root
                 .child(
                     card_shell(theme)
@@ -176,12 +167,7 @@ pub fn render(
                             fmt_speed(s.rx),
                         )),
                 )
-                .child(list_card(
-                    theme,
-                    tr("应用网络占用", "Per-app network"),
-                    Resource::Network,
-                    rows,
-                ));
+                .child(list_card(theme, net_list_title, Resource::Network, rows));
         }
         Resource::Disk => {
             let (disk_r, disk_w) = super::disk_series(&sampler::hist());
@@ -334,10 +320,4 @@ fn caption(theme: &Theme, text: &'static str) -> impl IntoElement {
         .text_size(px(11.))
         .text_color(theme.muted_foreground)
         .child(text)
-}
-
-/// 内存分段条的一段
-fn seg(gb: f64, total_gb: f64, color: gpui_kit::Rgba) -> impl IntoElement {
-    let f = ((gb / total_gb).clamp(0.0, 1.0)) as f32;
-    div().h(px(10.)).w(relative(f)).bg(color)
 }

@@ -1,34 +1,52 @@
 # AGENTS.md — StatBar 开发规范与约束
 
-macOS 菜单栏系统监视器：状态栏常驻图标，面板实时显示 CPU / 内存 / 网速。
+桌面常驻系统监视器：macOS 菜单栏 / Windows 托盘常驻图标，面板实时显示 CPU / 内存 / 网速。
 
 ## 技术栈
 
-- **UI**：gpui-kit 0.10（GPUI 生态，`gpui_kit` 单一依赖门面）+ objc2 0.6（AppKit 绑定）
-- **采样**：sysinfo 0.33 + libc（host_statistics64：VM 分类内存 + CPU tick 差分；
-  proc_pid_rusage：进程磁盘 IO）
+- **UI**：gpui-kit 0.10（GPUI 生态，`gpui_kit` 单一依赖门面），UI 层跨平台复用
+- **macOS**：objc2 0.6（AppKit 绑定）；采样 sysinfo 0.33 + libc
+  （host_statistics64：VM 分类内存 + CPU tick 差分；proc_pid_rusage：进程磁盘 IO）
   + IOKit（块设备驱动注册表统计 → 磁盘读写速率，extern shim 同 CGBitmapContextCreate）
-- **目标**：macOS 27+，aarch64；常驻 HUD 应用（Accessory，无 Dock 图标）
+  + nettop 子进程（每进程网速）
+- **Windows**：tray-icon 0.27（系统托盘，gpui 生态无托盘能力）+ windows 0.62
+  （GetSystemTimes / GlobalMemoryStatusEx / GetPerformanceInfo / PDH 磁盘计数器 /
+  IO_COUNTERS / SHGetFileInfo 进程图标）；毛玻璃为 gpui Blurred（DWM Acrylic）
+- **目标**：macOS 27+ aarch64（HUD 应用，Accessory 无 Dock 图标）；
+  Windows 10 1809+ x64（Acrylic 下限；托盘应用）
 
 ## 目录结构
 
 ```
 src/
-├── main.rs          入口装配（application/主题外观/状态栏/点击桥接/调试参数）
-├── app.rs           面板窗口生命周期：打开/定位/按视图联动高度
-├── status_item.rs   菜单栏状态项：组合图标绘制(CG+CoreText)/点击桥接/采样定时器
-├── sampler.rs       系统采样与明细发布（快照/历史/VM 分类/进程/网卡）
-├── prefs.rs         设置持久化（底色/透明度/主题外观 → NSUserDefaults）
-├── fmt.rs           数值格式化
-└── ui/
-    ├── mod.rs       PanelView 根视图 + View/Resource 状态机 + 主题三态 + 共享部件
-    ├── home.rs      主视图（三张资源卡，点击进入详情）
-    ├── detail.rs    资源详情视图（大图 + 明细列表）
-    └── settings.rs  设置视图（主题模式/底色预设/透明度/版本/框架信息）
+├── main.rs              入口装配（application/主题外观/平台图标/点击桥接/调试参数）
+├── platform.rs          平台小门面：系统版本串/打开链接/原生栈文案
+├── app.rs               面板窗口生命周期：打开/定位/按视图联动高度/失焦收起（内含平台分支）
+├── status_item.rs       【仅 macOS】菜单栏状态项：组合图标绘制(CG+CoreText)/点击桥接/采样定时器
+├── tray.rs              【仅 Windows】托盘：图标软件渲染(image)/点击与菜单桥接/失焦竞态记录
+├── sampler.rs           采样编排与数据模型（快照/历史/明细发布，平台无关）
+├── sampler/
+│   ├── mac_metrics.rs   【仅 macOS】host_statistics64/IOKit/proc_pid_rusage/nettop
+│   └── win_metrics.rs   【仅 Windows】GetSystemTimes/GetPerformanceInfo/PDH/IO_COUNTERS
+├── prefs.rs             设置持久化（macOS NSUserDefaults / Windows %APPDATA% 键值文件）
+├── i18n.rs              界面国际化：中文/英文（跟随系统语言，按平台读取）
+├── icons.rs             进程应用图标提取（macOS NSWorkspace / Windows SHGetFileInfo）
+├── fmt.rs               数值格式化
+└── ui/                  面板视图（跨平台，不 import 任何平台 crate）
+    ├── mod.rs           PanelView 根视图 + View/Resource 状态机 + 主题三态 + 共享部件
+    ├── home.rs          主视图（三张资源卡，点击进入详情）
+    ├── detail.rs        资源详情视图（大图 + 明细列表；内存分段消费 sampler::mem_segments）
+    └── settings.rs      设置视图（主题模式/底色预设/透明度/版本/框架信息）
 ```
 
-改动代码时遵守现有分层：采样逻辑进 `sampler`，AppKit 调用进 `status_item`，
-窗口管理进 `app`，视图进 `ui`。不要把逻辑塞回 main.rs。
+改动代码时遵守现有分层：**采样逻辑进 `sampler`（平台数据源进对应 `*_metrics`），
+平台壳层进 `status_item`（macOS）/`tray`（Windows），窗口管理进 `app`，视图进 `ui`。
+不要把逻辑塞回 main.rs；`ui/` 里不允许出现 objc2/windows crate 的 import。**
+
+平台差异统一走 `#[cfg(target_os = ...)]` 双轨：macOS 路径的行为尽量原样保留
+（它是实测调校过的基线），Windows 分支对齐语义即可。数据口径差异通过
+`sampler::mem_segments`（内存分类文案/配色）这类平台化发布函数吸收，
+UI 层不做 cfg。
 
 ## 组件、样式、动画：优先使用 gpui-kit
 
@@ -50,6 +68,8 @@ src/
 - `System::new()` 而非 `new_all()`（后者枚举全部进程，内存翻倍）
 - CPU 使用率是两次刷新的差分：详情页首帧全零，`ACTIVE_TICKS >= 2` 才发布列表
 - 空闲行为目标：一个 2s 定时器 + 微秒级采样 + 零 GPU/额外进程
+- Windows 网络明细是**网卡级速率**（sysinfo），无每进程口径——每进程网速需要
+  ETW，常驻开销不可接受，不要轻意引入
 
 ## 平台陷阱（都是实测踩过的，别再踩）
 
@@ -85,6 +105,45 @@ src/
 - `.id()` 来自 `InteractiveElement`、`.on_click()` 来自 `StatefulInteractiveElement`、
   `cx.new` 来自 `AppContext`——导入缺失时报"no method named"
 
+**Windows / tray-icon / gpui Windows 后端**
+- **退出模式**：非 macOS 平台 gpui 默认最后一个窗口关闭即退出进程
+  （`QuitMode::Default`）——托盘常驻应用必须 `with_quit_mode(QuitMode::Explicit)`，
+  退出只走托盘菜单的显式 `App::quit()`
+- **高度联动**：`window.resize` 是异步 SetWindowPos 且锚定旧原点——需要同时
+  改位置时（面板底边锚任务栏、向上生长）不要与它混用（会互相覆盖），
+  绕过它用一次 SetWindowPos 设 (x, y, w, h)（`app::set_panel_frame_win`），
+  gpui 经 WM_WINDOWPOSCHANGED / WM_SIZE 感知变化。
+  **注意 gpui 客户区比外层窗口矩形小一圈**（不可见 resize 边框
+  `WindowBorderOffset`，`window.resize` 内部经 `calculate_window_rect` 补偿）——
+  自己 SetWindowPos 直设外层矩形时必须量出当前「客户区屏幕矩形 − 外层矩形」
+  的边框宽度并外扩，否则客户区矮十几像素、视图底部被裁（实测踩过）
+- **托盘句柄**必须长期持有（thread_local，主线程）：Windows 上 drop `TrayIcon`
+  会立即移除图标（同 macOS 状态项强引用陷阱）；且 `TrayIcon` 非 Send（内部 Rc），
+  只在主线程访问
+- `SetWindowCompositionAttribute` 是未文档化 API，**不在 user32.lib 导入库内**——
+  静态 extern 声明链接期报 LNK2019，必须 LoadLibrary + GetProcAddress 动态解析
+  （`app::resolve_set_window_composition_attribute`）
+- **PDH 不可依赖**：perflib 性能计数器数据库在部分机器上损坏
+  （`PdhOpenQueryW` 直接失败，实测 0xC0000BBD）——全盘磁盘 IO 用
+  `NtQuerySystemInformation(SystemProcessInformation)` 汇总 IO_COUNTERS
+  （`win_metrics::system_io_counters`，单次内核调用，微秒级），
+  布局按 Win10/11 固定头部偏移（IO 计数在 0xD0/0xD8）
+- 托盘点击的竞态：点托盘图标会先让面板失焦（`WM_ACTIVATE` → 收起）、
+  点击事件随后才送达——不豁免的话面板永远关不上。解法是失焦时记录时刻，
+  300ms 内的 Toggle 视为那次点击（`tray::recent_deactivation`），
+  语义对应 macOS 的 `pointer_on_button` 豁免
+- 托盘事件矩形是**物理像素**，gpui 的显示器边界是**逻辑像素**（物理/缩放）；
+  `PlatformDisplay` trait 不暴露缩放比——用 `MonitorFromPoint` +
+  `GetDpiForMonitor` 自算（`app::dpi_scale_at`）
+- `WindowKind::PopUp` 在 Windows 是无边框 + 不进任务栏 + 置顶
+  （WS_EX_TOOLWINDOW|TOPMOST），面板窗口选项直接复用；置顶无运行时 API，
+  需要时经 HWND 调 SetWindowPos
+- 毛玻璃：`WindowBackgroundAppearance::Blurred` 在 Windows 上是 Acrylic
+  （Win10 1809+）；透明度滑条映射进 AccentPolicy 渐变 tint alpha
+  （同一 frost 公式）
+- 图标提取：`SHGetFileInfoW` 拿 HICON 后 `GetIconInfo` + `GetDIBits`（负高度
+  自顶向下）解 RGBA；无 alpha 通道的旧图标（全 0 alpha）回退为不透明
+
 ## 调试
 
 ```sh
@@ -98,6 +157,10 @@ cargo run --release -- --open-settings # 启动即进设置
 
 面板冻结/卡死用 `sample <pid> 2 -file out.txt` 采样定位
 （主线程卡在 `Mutex::lock` = 我们的自死锁，见上）。
+
+macOS 路径无法在 Windows 上编译验证——本地改完 macOS 相关代码后，
+编译正确性由 CI（`ci.yml` 的 macOS job）兜底；Windows 路径本地
+`cargo build --release` 直接验证。
 
 ## 风格
 

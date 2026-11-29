@@ -3,8 +3,6 @@
 
 use std::sync::{Mutex, OnceLock};
 
-use objc2_foundation::NSLocale;
-
 use crate::prefs;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -70,11 +68,13 @@ pub fn lang() -> Lang {
     }
 }
 
-/// 系统首选语言只在首次取用时读取一次（NSLocale 调用不便频繁进行）
+/// 系统首选语言只在首次取用时读取一次
+/// macOS：NSLocale（调用不便频繁进行）
+#[cfg(target_os = "macos")]
 fn system_lang() -> Lang {
     static SYSTEM: OnceLock<Lang> = OnceLock::new();
     *SYSTEM.get_or_init(|| {
-        let first = NSLocale::preferredLanguages()
+        let first = objc2_foundation::NSLocale::preferredLanguages()
             .firstObject()
             .map(|s| s.to_string())
             .unwrap_or_default();
@@ -82,6 +82,18 @@ fn system_lang() -> Lang {
             Lang::Zh
         } else {
             Lang::En
+        }
+    })
+}
+
+/// Windows：sys-locale 读 UI 语言（如 zh-CN / en-US）
+#[cfg(target_os = "windows")]
+fn system_lang() -> Lang {
+    static SYSTEM: OnceLock<Lang> = OnceLock::new();
+    *SYSTEM.get_or_init(|| {
+        match sys_locale::get_locale() {
+            Some(locale) if locale.to_lowercase().starts_with("zh") => Lang::Zh,
+            _ => Lang::En,
         }
     })
 }

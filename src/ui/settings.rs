@@ -1,8 +1,5 @@
 //! 设置视图：外观（主题模式 / 底色预设 / 透明度）/ 框架信息 / 关于（版本 / 开发者 / 仓库 / 协议）。
 
-use objc2_app_kit::NSWorkspace;
-use objc2_foundation::{NSProcessInfo, NSString, NSURL};
-
 use gpui_kit::{
     Context, Div, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, px,
@@ -29,9 +26,8 @@ pub fn render(
     theme: &Theme,
     slider: &gpui_kit::Entity<SliderState>,
 ) -> Div {
-    let os = NSProcessInfo::processInfo()
-        .operatingSystemVersionString()
-        .to_string();
+    let os = crate::platform::os_version_string();
+    let (bindings, renderer) = crate::platform::ui_stack_info();
     let skin = super::panel_skin();
     let choice = super::theme_choice();
     // 底色预设按当前外观极性分组显示：暗色主题给深色组，亮色主题给亮色组
@@ -183,8 +179,8 @@ pub fn render(
                 .child(section_title(theme, tr("框架信息", "Frameworks")))
                 .child(kv_row(theme, tr("界面框架", "UI framework"), "GPUI · gpui-kit 0.10".into()))
                 .child(kv_row(theme, tr("系统采样", "Sampling"), "sysinfo 0.33".into()))
-                .child(kv_row(theme, tr("原生绑定", "Bindings"), "objc2 0.6".into()))
-                .child(kv_row(theme, tr("渲染后端", "Renderer"), "Metal".into()))
+                .child(kv_row(theme, tr("原生绑定", "Bindings"), bindings.into()))
+                .child(kv_row(theme, tr("渲染后端", "Renderer"), renderer.into()))
                 .child(kv_row(theme, tr("系统", "OS"), os)),
         )
         // 关于：应用 / 版本 / 开发者 / 仓库 / 协议（开发者、仓库、协议可点击跳转）
@@ -297,13 +293,7 @@ fn kv_link_row(
                 .underline()
                 .cursor_pointer()
                 .hover(move |s| s.text_color(hover))
-                .on_click(move |_, _, _| open_url(url))
+                .on_click(move |_, _, _| crate::platform::open_url(url))
                 .child(value),
         )
-}
-
-fn open_url(url: &str) {
-    if let Some(nsurl) = NSURL::URLWithString(&NSString::from_str(url)) {
-        NSWorkspace::sharedWorkspace().openURL(&nsurl);
-    }
 }

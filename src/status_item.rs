@@ -21,6 +21,7 @@ use objc2_foundation::{
     NSMutableAttributedString, NSRange, NSPoint, NSRect, NSSize, NSString, NSTimer,
 };
 
+use crate::app::PanelCmd;
 use crate::fmt::fmt_speed;
 use crate::sampler;
 
@@ -34,10 +35,10 @@ thread_local! {
 }
 
 /// 点击事件通道：AppKit 回调发、GPUI 前台任务收。空闲时零唤醒。
-static CLICK_TX: Mutex<Option<async_channel::Sender<()>>> = Mutex::new(None);
+static CLICK_TX: Mutex<Option<async_channel::Sender<PanelCmd>>> = Mutex::new(None);
 
 /// 注册点击事件通道（main 装配时调用一次）
-pub fn set_click_channel(tx: async_channel::Sender<()>) {
+pub fn set_click_channel(tx: async_channel::Sender<PanelCmd>) {
     *CLICK_TX.lock().unwrap() = Some(tx);
 }
 
@@ -70,7 +71,7 @@ define_class!(
         #[unsafe(method(toggle))]
         fn toggle(&self) {
             if let Some(tx) = CLICK_TX.lock().unwrap().as_ref() {
-                let _ = tx.try_send(());
+                let _ = tx.try_send(PanelCmd::Toggle);
             }
         }
     }

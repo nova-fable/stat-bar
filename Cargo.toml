@@ -2,13 +2,23 @@
 name = "statbar"
 version = "0.1.2"
 edition = "2021"
-description = "StatBar — macOS 菜单栏系统监视器"
+description = "StatBar — 桌面常驻系统监视器（macOS 菜单栏 / Windows 托盘）"
 authors = ["dsjerry"]
 license = "MIT"
 repository = "https://github.com/nova-fable/stat-bar"
 readme = "README.md"
 
 [dependencies]
+# 菜单栏/托盘点击 → GPUI 的桥接通道（gpui 依赖树里已有，executor 无关）
+async-channel = "2"
+# 系统采样：CPU / 内存 / 网络 / 进程（跨平台，内部走各平台原生 API）
+sysinfo = "0.33"
+image = "0.25"
+smallvec = "1"
+# UI：gpui-kit 是 gpui 的统一门面（应用只列这一个），gpui 由它带入
+gpui-kit = "0.10.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
 # AppKit 绑定：状态栏、菜单。特性按用到的类开启
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSString", "NSTimer", "NSGeometry", "NSAttributedString", "NSDictionary", "NSRange", "NSURL", "NSUserDefaults", "NSArray", "NSLocale"] }
@@ -46,15 +56,28 @@ objc2-core-foundation = { version = "0.3", features = ["CFAttributedString", "CF
 objc2-core-text = { version = "0.3", features = ["CTLine", "objc2-core-graphics"] }
 # NSTimer 的 block 变体需要它
 block2 = "0.6"
-# AppKit 点击 → GPUI 的桥接通道（gpui 依赖树里已有，executor 无关）
-async-channel = "2"
-# 面板毛玻璃层透明度同步：经 raw handle 拿 gpui content view（NSView）
-raw-window-handle = "0.6"
-# 系统采样：CPU / 内存 / 网络（跨平台，内部走各平台原生 API）
-sysinfo = "0.33"
 # macOS VM 分类内存统计（联动/活跃/已压缩）：host_statistics64
 libc = "0.2"
-image = "0.25"
-smallvec = "1"
-# UI：gpui-kit 是 gpui 的统一门面（应用只列这一个），gpui 由它带入
-gpui-kit = "0.10.0"
+# 毛玻璃层透明度同步：经 raw handle 拿 gpui content view（NSView）
+raw-window-handle = "0.6"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# 系统托盘：gpui 生态没有托盘能力，tray-icon 是该能力的现成实现（Win32 原生）
+tray-icon = "0.27"
+# 毛玻璃强度同步：经 raw handle 拿 HWND 调 SetWindowCompositionAttribute
+raw-window-handle = "0.6"
+# 系统首选语言（国际化跟随系统）
+sys-locale = "0.3"
+# Win32 采样与图标提取：GetSystemTimes / GetPerformanceInfo / NtQuerySystemInformation(IO_COUNTERS) / SHGetFileInfo
+windows = { version = "0.62", features = [
+    "Wdk_System_SystemInformation",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
