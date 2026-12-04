@@ -11,10 +11,10 @@ A desktop-resident system monitor. CPU, memory and network speed live in the mac
 
 - **Menu bar / tray**: a compact combined icon showing the CPU trend and memory usage in real time (network speed goes into the tooltip on Windows)
 - **Panel**: CPU, memory, network and disk cards. Click one to open its detail view (large trend charts, memory breakdown, per-process and per-interface details)
-- **Temperature**: the CPU and disk detail views show the SoC die temperature and the built-in SSD's NAND temperature (Apple Silicon exposes no memory temperature sensor)
-- **Speed test**: overall bandwidth shown on a semi-circular gauge that tracks the rate live during the test (download, upload, latency, responsiveness), plus a per-site comparison (first-byte latency and download throughput for GitHub, npm, a mirror and crates.io)
-- **Background testing**: a running test survives the panel closing; only the Stop button ends it, and reopening the panel returns to the running test
-- **Rate units**: switch between bytes per second (MB/s) and bits per second (Mbps) at any time, before or after a test; the choice is remembered
+- **Temperature (macOS only)**: the CPU and disk detail views show the SoC die temperature and the built-in SSD's NAND temperature (Apple Silicon exposes no memory temperature sensor)
+- **Speed test (macOS only)**: overall bandwidth shown on a semi-circular gauge that tracks the rate live during the test (download, upload, latency, responsiveness), plus a per-site comparison (first-byte latency and download throughput for GitHub, npm, a mirror and crates.io)
+- **Background testing (macOS only)**: a running test survives the panel closing; only the Stop button ends it, and reopening the panel returns to the running test
+- **Rate units (macOS only)**: switch between bytes per second (MB/s) and bits per second (Mbps) at any time, before or after a test; the choice is remembered
 - **Settings**: theme (follow system / light / dark), language (follow system / 中文 / English), panel base color and opacity, all persisted
 - **Low footprint**: the main view never enumerates processes; process and network details are only sampled while a detail view is open
 
