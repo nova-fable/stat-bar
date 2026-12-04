@@ -11,6 +11,10 @@ A desktop-resident system monitor. CPU, memory and network speed live in the mac
 
 - **Menu bar / tray**: a compact combined icon showing the CPU trend and memory usage in real time (network speed goes into the tooltip on Windows)
 - **Panel**: CPU, memory, network and disk cards. Click one to open its detail view (large trend charts, memory breakdown, per-process and per-interface details)
+- **Temperature**: the CPU and disk detail views show the SoC die temperature and the built-in SSD's NAND temperature (Apple Silicon exposes no memory temperature sensor)
+- **Speed test**: overall bandwidth shown on a semi-circular gauge that tracks the rate live during the test (download, upload, latency, responsiveness), plus a per-site comparison (first-byte latency and download throughput for GitHub, npm, a mirror and crates.io)
+- **Background testing**: a running test survives the panel closing; only the Stop button ends it, and reopening the panel returns to the running test
+- **Rate units**: switch between bytes per second (MB/s) and bits per second (Mbps) at any time, before or after a test; the choice is remembered
 - **Settings**: theme (follow system / light / dark), language (follow system / 中文 / English), panel base color and opacity, all persisted
 - **Low footprint**: the main view never enumerates processes; process and network details are only sampled while a detail view is open
 
@@ -74,25 +78,28 @@ Debug flags (launch straight into a view, handy during development):
 | `--open-cpu` | open the CPU detail on launch |
 | `--open-net` | open the network detail on launch |
 | `--open-disk` | open the disk detail on launch |
+| `--open-speed` | open the speed test on launch |
 | `--open-settings` | open settings on launch |
 
 ## Project layout
 
 ```text
 src/
-├── main.rs              entry point (app, theme, language, resident icon, click bridge, debug flags)
-├── platform.rs          small platform facade: OS version string / open link / native stack info
+├── main.rs              entry point (app, theme, language, platform icon, click bridge, debug flags)
+├── platform.rs          platform facade: OS version / open URL / native stack label
 ├── app.rs               panel window lifecycle: open / position / resize per view / dismiss on blur
 ├── status_item.rs       [macOS only] menu bar item: combined icon (CoreGraphics + CoreText), click bridge, sampling timer
-├── tray.rs              [Windows only] tray icon: software-rendered icon, click and menu bridge
-├── sampler.rs           sampling orchestration and data model (snapshot / history / detail publishing)
+├── tray.rs              [Windows only] tray: software-rendered icon, click and menu bridge
+├── sampler.rs           sampling orchestration and data model (snapshot / history / details)
 ├── sampler/mac_metrics.rs   [macOS only] host_statistics64 / IOKit / proc_pid_rusage / nettop
 ├── sampler/win_metrics.rs   [Windows only] GetSystemTimes / GetPerformanceInfo / PDH / IO_COUNTERS
+├── nettest.rs           [macOS only] network speed tests (built-in bandwidth test + per-site curl tests + live rate sampling)
+├── thermal.rs           [macOS only] temperature reading (HID sensors, sampled only in CPU / disk details)
 ├── i18n.rs              UI localization: Chinese / English, follows the system language by default
-├── prefs.rs             persisted settings (macOS NSUserDefaults / Windows key-value file under %APPDATA%)
-├── fmt.rs               number formatting
+├── prefs.rs             persisted settings (macOS NSUserDefaults / Windows %APPDATA% key-value file)
+├── fmt.rs               number formatting and rate-unit conversion
 ├── icons.rs             app icon extraction for process details
-└── ui/                  panel views: home, resource details, settings, theme modes (shared across platforms)
+└── ui/                  panel views: home, resource details, speed test, settings, theme modes (shared across platforms)
 ```
 
 `scripts/` contains the packaging scripts (`bundle.sh` builds the `.app`, `make-dmg.sh` builds the DMG). `assets/` holds the app icon and the DMG background.

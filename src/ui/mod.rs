@@ -3,6 +3,7 @@
 mod detail;
 mod home;
 mod settings;
+mod speedtest;
 
 use std::time::Duration;
 
@@ -29,6 +30,7 @@ pub enum View {
     Home,
     Settings,
     Detail(Resource),
+    SpeedTest,
 }
 
 /// 资源种类（与采样模块的 ACTIVE 编号一一对应）
@@ -208,6 +210,26 @@ pub(crate) fn init_theme(cx: &mut App) {
     apply_theme(theme_choice(), None, cx);
 }
 
+/// 视图对后台资源的需求：明细枚举（进程 / 网卡）按资源种类开启，
+/// 温度采样只在会显示温度的详情页（CPU / 磁盘）开启
+fn bind_view_resources(view: View) {
+    crate::sampler::set_active(match view {
+        View::Detail(r) => Some(r.kind()),
+        _ => None,
+    });
+    crate::thermal::set_enabled(matches!(
+        view,
+        View::Detail(Resource::Cpu) | View::Detail(Resource::Disk)
+    ));
+}
+
+/// 面板收起 / 关闭：释放只在视图可见时才需要的后台资源
+/// （明细枚举与温度采样线程），守住常驻应用的占用约束
+pub(crate) fn release_view_resources() {
+    crate::sampler::set_active(None);
+    crate::thermal::set_enabled(false);
+}
+
 pub struct PanelView {
     focus: FocusHandle,
     view: View,
@@ -219,7 +241,7 @@ pub struct PanelView {
 }
 
 impl PanelView {
-    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>, view: View) -> Self {
         // 聚焦根视图，键盘事件（Esc）才能路由进来
         let focus = cx.focus_handle();
         focus.focus(window, cx);
@@ -239,11 +261,16 @@ impl PanelView {
 
         let _activation_sub =
             cx.observe_window_activation(window, |_, window, _| app::dismiss_on_deactivate(window));
-        // 每 2s 通知重绘；窗口关闭（update 失败）时退出循环
+        // 每 2s 通知重绘；测速进行中加快到 0.5s（倒计时 / 进度即时刷新）。
+        // 窗口关闭（update 失败）时退出循环
         cx.spawn(async move |this, cx| {
             loop {
+                let fast = this
+                    .update(cx, |v, _| v.view == View::SpeedTest && crate::nettest::is_running())
+                    .unwrap_or(false);
+                let secs = if fast { 0.5 } else { sampler::TICK_SECS };
                 cx.background_executor()
-                    .timer(Duration::from_secs_f64(sampler::TICK_SECS))
+                    .timer(Duration::from_secs_f64(secs))
                     .await;
                 if this.update(cx, |_, cx| cx.notify()).is_err() {
                     break;
@@ -268,22 +295,23 @@ impl PanelView {
             }
         })
         .detach();
+        // 初始视图的资源绑定（new 不经过 apply_view）
+        bind_view_resources(view);
         Self {
             focus,
-            view: View::Home,
+            // 由 app::toggle_panel 决定：后台测速进行中时直接回到测速视图
+            view,
             slider_state,
             _appearance_sub,
             _activation_sub,
         }
     }
 
-    /// 切换视图：同步采样的明细资源与窗口高度
+    /// 切换视图：同步采样的明细资源与窗口高度。
+    /// 测速不随视图切换中止——后台跑完即可，只有界面上的「停止」才中止（见 `nettest`）。
     pub(crate) fn apply_view(&mut self, view: View) {
         self.view = view;
-        crate::sampler::set_active(match view {
-            View::Detail(r) => Some(r.kind()),
-            _ => None,
-        });
+        bind_view_resources(view);
     }
 
     fn view_h(&self) -> f32 {
@@ -335,6 +363,7 @@ impl Render for PanelView {
             View::Home => root.child(home::render(cx, &theme, &sampler::snapshot())),
             View::Settings => root.child(settings::render(cx, &theme, &self.slider_state)),
             View::Detail(r) => root.child(detail::render(cx, &theme, r, &sampler::snapshot())),
+            View::SpeedTest => root.child(speedtest::render(cx, &theme)),
         }
     }
 }

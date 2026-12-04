@@ -160,6 +160,8 @@ pub fn render(cx: &mut Context<PanelView>, theme: &Theme, s: &Snapshot) -> Div {
                     }),
                 ))
                 .child(icon_button(theme, "quit-btn", IconName::Power, |_, _, cx| {
+                    // 退出前处决测速子进程，避免应用退出后子进程继续跑
+                    crate::nettest::abort();
                     cx.quit();
                 })),
         )

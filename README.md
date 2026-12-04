@@ -11,6 +11,10 @@
 
 - **状态栏 / 托盘**：常驻组合图标，实时显示 CPU 趋势与内存占用（Windows 上网速在 tooltip）
 - **面板**：CPU、内存、网络、磁盘卡片，点击进入详情视图（大图趋势、内存分类、进程与网卡明细）
+- **温度**：CPU 与磁盘详情页显示芯片 die 温度 / 内置 SSD 的 NAND 温度（Apple Silicon 无内存温度传感器）
+- **测速**：总网速（半圆仪表盘实时显示测试中的速率，下行 / 上行 / 延迟 / 响应性）与多站点对比（GitHub、npm、镜像、crates.io 的首字节延迟与下载速度）
+- **后台测速**：测速不随面板收起而中断，只有点「停止」才中止；重开面板会回到正在跑的测试
+- **速率单位**：字节每秒（MB/s）与比特每秒（Mbps）随时切换，测速前后都生效，选择会记住
 - **设置**：主题跟随系统 / 亮色 / 暗色，语言跟随系统 / 中文 / English，面板底色与透明度可调，设置持久化
 - **低占用**：主视图不枚举进程；进程与网卡明细仅在详情视图打开时采样
 
@@ -79,6 +83,7 @@ scripts/make-dmg.sh StatBar.dmg          # 生成拖拽安装的 DMG
 | `--open-cpu` | 启动即进入 CPU 详情 |
 | `--open-net` | 启动即进入网络详情 |
 | `--open-disk` | 启动即进入磁盘详情 |
+| `--open-speed` | 启动即进入测速 |
 | `--open-settings` | 启动即进入设置 |
 
 ## 项目结构
@@ -93,11 +98,13 @@ src/
 ├── sampler.rs           采样编排与数据模型（快照 / 历史 / 明细发布）
 ├── sampler/mac_metrics.rs   【仅 macOS】host_statistics64 / IOKit / proc_pid_rusage / nettop
 ├── sampler/win_metrics.rs   【仅 Windows】GetSystemTimes / GetPerformanceInfo / PDH / IO_COUNTERS
+├── nettest.rs           【仅 macOS】网速测试（系统测速 + 多站点 curl 测速 + 实时速率采样）
+├── thermal.rs           【仅 macOS】温度读取（HID 温度传感器，仅 CPU / 磁盘详情页采样）
 ├── i18n.rs              界面国际化：中文 / 英文，默认跟随系统语言
 ├── prefs.rs             设置持久化（macOS NSUserDefaults / Windows %APPDATA% 键值文件）
-├── fmt.rs               数值格式化
+├── fmt.rs               数值格式化与速率单位换算
 ├── icons.rs             进程应用图标提取（用于进程明细）
-└── ui/                  面板视图：主页、资源详情、设置与主题三态（跨平台复用）
+└── ui/                  面板视图：主页、资源详情、测速、设置与主题三态（跨平台复用）
 ```
 
 `scripts/` 为打包脚本（`bundle.sh` 生成 `.app`，`make-dmg.sh` 生成 DMG），`assets/` 存放应用图标与 DMG 背景图。

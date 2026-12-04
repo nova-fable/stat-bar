@@ -6,6 +6,7 @@ use gpui_kit::{
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::theme::Theme;
 
 use super::{PanelView, Resource, View};
@@ -14,6 +15,8 @@ use crate::fmt::fmt_speed;
 use crate::i18n::tr;
 use crate::icons;
 use crate::sampler::{self, Snapshot};
+use crate::nettest;
+use crate::thermal;
 
 pub fn render(
     cx: &mut Context<PanelView>,
@@ -61,15 +64,30 @@ pub fn render(
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .child(resource.title()),
                         ),
-                ),
+                )
+                // 网络详情头部右侧：测速入口（测速是 macOS 能力，其他平台由
+                // nettest::SUPPORTED 关闭，UI 层不写平台 cfg）
+                .children((resource == Resource::Network && nettest::SUPPORTED).then(|| {
+                    Button::new("speedtest-btn")
+                        .ghost()
+                        .compact()
+                        .icon(IconName::Gauge)
+                        .label(tr("测速", "Speed test"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.apply_view(View::SpeedTest);
+                            app::set_panel_frame(window, app::view_h(&View::SpeedTest));
+                            cx.notify();
+                        }))
+                })),
         );
 
     match resource {
         Resource::Cpu => {
+            let temps = thermal::temps();
             root = root
                 .child(
                     card_shell(theme)
-                        .child(caption(theme, tr("使用率", "Usage")))
+                        .child(caption_row(theme, tr("使用率", "Usage"), temps.cpu))
                         .child(super::big_value(theme, format!("{:.0}%", s.cpu)))
                         // 用户态 / 系统态图例（配色与折线一致，参考系统活动监视器）
                         .child(super::legend_row(
@@ -171,10 +189,11 @@ pub fn render(
         }
         Resource::Disk => {
             let (disk_r, disk_w) = super::disk_series(&sampler::hist());
+            let temps = thermal::temps();
             root = root
                 .child(
                     card_shell(theme)
-                        .child(caption(theme, tr("IO 速率", "I/O rate")))
+                        .child(caption_row(theme, tr("IO 速率", "I/O rate"), temps.disk))
                         .child(super::disk_io_chart(disk_r, disk_w, 140.0))
                         .child(super::legend_row(
                             &theme,
@@ -301,8 +320,8 @@ fn proc_row(fg: gpui_kit::Hsla, muted: gpui_kit::Hsla, row: &sampler::DetailRow)
         )
 }
 
-/// 卡片外壳
-fn card_shell(theme: &Theme) -> Div {
+/// 卡片外壳（speedtest 视图复用）
+pub(super) fn card_shell(theme: &Theme) -> Div {
     div()
         .flex()
         .flex_col()
@@ -314,8 +333,35 @@ fn card_shell(theme: &Theme) -> Div {
         .rounded(px(12.))
 }
 
-/// 说明文字
-fn caption(theme: &Theme, text: &'static str) -> impl IntoElement {
+/// 说明行：左侧标题，右侧温度徽标。
+/// 无传感器 / 尚未采样到时不显示徽标——不编造数值，也不占位误导
+fn caption_row(theme: &Theme, text: &'static str, temp: Option<f64>) -> Div {
+    div()
+        .flex()
+        .justify_between()
+        .items_center()
+        .child(caption(theme, text))
+        .children(temp.map(|c| {
+            div()
+                .flex()
+                .gap_1()
+                .items_center()
+                .child(
+                    Icon::new(IconName::Thermometer)
+                        .size(px(11.))
+                        .text_color(theme.muted_foreground),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(theme.foreground)
+                        .child(SharedString::from(format!("{c:.0}°C"))),
+                )
+        }))
+}
+
+/// 说明文字（speedtest 视图复用）
+pub(super) fn caption(theme: &Theme, text: &'static str) -> impl IntoElement {
     div()
         .text_size(px(11.))
         .text_color(theme.muted_foreground)

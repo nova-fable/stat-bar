@@ -6,10 +6,12 @@
 //! - `sampler`：系统采样与明细数据发布（平台数据源在 `sampler/mac_metrics`、`sampler/win_metrics`）
 //! - `app`：面板窗口生命周期（打开 / 定位 / 按视图联动高度）
 //! - `ui`：面板视图（主页 / 资源详情 / 设置）与主题外观三态
-//! - `prefs`：设置持久化（底色 / 透明度 / 主题外观 / 语言选择）
+//! - `prefs`：设置持久化（底色 / 透明度 / 主题外观 / 语言 / 速率单位选择）
+//! - `nettest`（macOS）/ 同名空实现（其他平台）：测速（总带宽 + 多站点）
+//! - `thermal`（macOS）/ 同名空实现（其他平台）：温度读取（HID 温度传感器）
 //!
 //! 运行：cargo run --release
-//! 调试：--open-panel / --open-settings / --open-cpu / --open-net / --open-disk
+//! 调试：--open-panel / --open-settings / --open-cpu / --open-net / --open-disk / --open-speed
 
 #[cfg(target_os = "macos")]
 mod status_item;
@@ -23,6 +25,19 @@ mod icons;
 mod platform;
 mod prefs;
 mod sampler;
+// 测速 / 温度是 macOS 专有能力：其他平台挂同名空实现，UI 层照常调用、不写 cfg
+#[cfg(target_os = "macos")]
+#[path = "nettest.rs"]
+mod nettest;
+#[cfg(not(target_os = "macos"))]
+#[path = "nettest_stub.rs"]
+mod nettest;
+#[cfg(target_os = "macos")]
+#[path = "thermal.rs"]
+mod thermal;
+#[cfg(not(target_os = "macos"))]
+#[path = "thermal_stub.rs"]
+mod thermal;
 mod ui;
 
 use std::time::Instant;
@@ -46,6 +61,7 @@ fn main() {
         gpui_kit::init(cx);
         // 主题外观：恢复持久化的选择并应用（默认跟随系统，亮 / 暗可在设置切换）
         i18n::init();
+        fmt::init_speed_unit();
         ui::init_theme(cx);
 
         // 桥接循环：收到图标点击事件 → 在 GPUI 主线程切换面板。空闲时零唤醒。
@@ -92,6 +108,8 @@ fn main() {
             Some(View::Detail(Resource::Cpu))
         } else if want("--open-net") {
             Some(View::Detail(Resource::Network))
+        } else if want("--open-speed") {
+            Some(View::SpeedTest)
         } else if want("--open-disk") {
             Some(View::Detail(Resource::Disk))
         } else if want("--open-settings") {

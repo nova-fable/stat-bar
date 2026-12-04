@@ -21,7 +21,7 @@ use objc2_foundation::{NSRect, NSObjectProtocol};
 #[cfg(target_os = "windows")]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 #[cfg(target_os = "macos")]
-use raw_window_handle::{HasWindowHandle as _, RawWindowHandle as _};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Bounds, Entity, Pixels, Styled, Window, WindowBounds,
@@ -32,7 +32,7 @@ use gpui_kit::{
 use crate::status_item;
 #[cfg(target_os = "windows")]
 use crate::tray;
-use crate::ui::{PanelView, Resource, View};
+use crate::ui::{self, PanelView, Resource, View};
 
 /// 状态栏/托盘 → GPUI 主线程的指令（经 async_channel 桥接，空闲时零唤醒）
 pub enum PanelCmd {
@@ -50,13 +50,17 @@ pub const VIEW_SETTINGS_H: f32 = 650.0;
 pub const VIEW_DETAIL_H: f32 = 686.0;
 /// CPU 详情：比其他详情多两行用户态/系统态图例，趋势图也更高
 pub const VIEW_CPU_DETAIL_H: f32 = 778.0;
-/// 磁盘详情：蝶形 IO 曲线 + 读/写图例 + 进程列表
-pub const VIEW_DISK_DETAIL_H: f32 = 720.0;
+/// 磁盘详情：蝶形 IO 曲线 + 读/写图例 + 温度徽标 + 进程列表
+pub const VIEW_DISK_DETAIL_H: f32 = 727.0;
+/// 测速视图：总网速卡（半圆仪表盘 + 上行条 + 2 行 + 按钮 + 状态行）
+/// + 站点测速卡（5 行 + 按钮 + 状态行）；高度为实测内容高度
+pub const VIEW_SPEEDTEST_H: f32 = 713.0;
 
 pub fn view_h(view: &View) -> f32 {
     match view {
         View::Home => VIEW_HOME_H,
         View::Settings => VIEW_SETTINGS_H,
+        View::SpeedTest => VIEW_SPEEDTEST_H,
         View::Detail(r) => match r {
             Resource::Cpu => VIEW_CPU_DETAIL_H,
             Resource::Disk => VIEW_DISK_DETAIL_H,
@@ -68,6 +72,16 @@ pub fn view_h(view: &View) -> f32 {
 thread_local! {
     static PANEL_HANDLE: RefCell<Option<AnyWindowHandle>> = const { RefCell::new(None) };
     static PANEL_VIEW: RefCell<Option<Entity<PanelView>>> = const { RefCell::new(None) };
+}
+
+/// 面板打开时的初始视图：测速在后台跑着就回到测速视图，否则回主页。
+/// 打开前只取一次，同时用于初始窗口高度，避免两者不一致。
+pub fn initial_view() -> View {
+    if crate::nettest::is_running() {
+        View::SpeedTest
+    } else {
+        View::Home
+    }
 }
 
 pub fn panel_handle() -> Option<AnyWindowHandle> {
@@ -88,7 +102,9 @@ pub fn toggle_panel(cx: &mut App) {
             return;
         }
     }
-    let bounds = panel_bounds(cx);
+    // 单次取值：初始视图与其高度必须来自同一次判断
+    let target = initial_view();
+    let bounds = panel_bounds(cx, view_h(&target));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         kind: WindowKind::PopUp,
@@ -107,9 +123,13 @@ pub fn toggle_panel(cx: &mut App) {
         let should_open = match slot.take() {
             Some(handle) => {
                 // 窗口若已被系统自动关闭，update 会报错 → 走重新打开
-                handle
+                let gone = handle
                     .update(cx, |_root, window, _cx| window.remove_window())
-                    .is_err()
+                    .is_err();
+                if !gone {
+                    ui::release_view_resources();
+                }
+                gone
             }
             None => true,
         };
@@ -118,7 +138,7 @@ pub fn toggle_panel(cx: &mut App) {
             // 盖住毛玻璃层与面板底色，透明度因此不可见；这里用 Root 自身的样式覆盖它
             let mut built = None;
             match cx.open_window(options, |window, cx| {
-                let view = cx.new(|cx| PanelView::new(window, cx));
+                let view = cx.new(|cx| PanelView::new(window, cx, target));
                 built = Some(view.clone());
                 cx.new(|cx| {
                     let mut root = gpui_kit::base::Root::new(view, window, cx);
@@ -143,6 +163,7 @@ pub fn close_panel(cx: &mut App) {
         let _ = handle.update(cx, |_, window, _| window.remove_window());
         PANEL_HANDLE.with(|c| *c.borrow_mut() = None);
         PANEL_VIEW.with(|c| *c.borrow_mut() = None);
+        ui::release_view_resources();
     }
 }
 
@@ -165,6 +186,7 @@ pub fn dismiss_on_deactivate(window: &mut Window) {
     }
     window.remove_window();
     PANEL_HANDLE.with(|c| *c.borrow_mut() = None);
+    ui::release_view_resources();
 }
 
 /// 调整面板窗口高度。
@@ -406,26 +428,26 @@ unsafe fn set_acrylic_gradient(hwnd: *mut core::ffi::c_void, frost: f64) -> bool
 
 /// macOS：以状态栏按钮为锚点计算面板位置（gpui 坐标系原点在左上）
 #[cfg(target_os = "macos")]
-fn panel_bounds(_cx: &mut App) -> Bounds<Pixels> {
+fn panel_bounds(_cx: &mut App, target_h: f32) -> Bounds<Pixels> {
     let mtm = MainThreadMarker::new().expect("main thread");
 
     status_item::with_status_button(|button| {
         let Some(button) = button else {
-            return fallback_bounds(mtm);
+            return fallback_bounds(mtm, target_h);
         };
         let Some(window) = button.window() else {
-            return fallback_bounds(mtm);
+            return fallback_bounds(mtm, target_h);
         };
         // 按钮所在屏幕的全局 frame（AppKit 左下原点）
         let Some(screen_frame) = window.screen().map(|s| s.frame()) else {
-            return fallback_bounds(mtm);
+            return fallback_bounds(mtm, target_h);
         };
         let f: NSRect = window.frame();
 
         // 状态栏窗口在布局完成前会报告退化 frame（如 122x0）——此时退回屏幕右上角
         if f.size.height < 4.0 {
             eprintln!("[statbar] 状态栏窗口 frame 退化（{f:?}），使用右上角回退");
-            return fallback_bounds(mtm);
+            return fallback_bounds(mtm, target_h);
         }
 
         // x：多屏时屏幕本地坐标 ≠ 全局坐标，x 限制在按钮所在屏幕的全局水平范围内
@@ -443,7 +465,7 @@ fn panel_bounds(_cx: &mut App) -> Bounds<Pixels> {
         );
         Bounds {
             origin: point(px(x), px(y_top as f32 + 4.0)),
-            size: size(px(PANEL_W), px(VIEW_HOME_H)),
+            size: size(px(PANEL_W), px(target_h)),
         }
     })
 }
@@ -453,9 +475,9 @@ fn panel_bounds(_cx: &mut App) -> Bounds<Pixels> {
 /// 用图标所在监视器的 DPI 换算成逻辑像素后再定位；Win32 全局屏幕坐标
 /// 原点已在左上，无需坐标系换算。
 #[cfg(target_os = "windows")]
-fn panel_bounds(cx: &mut App) -> Bounds<Pixels> {
+fn panel_bounds(cx: &mut App, target_h: f32) -> Bounds<Pixels> {
     let Some((px_x, px_y, px_w, px_h)) = tray::last_icon_rect() else {
-        return fallback_bounds_win(cx);
+        return fallback_bounds_win(cx, target_h);
     };
     let center = (px_x + px_w / 2.0, px_y + px_h / 2.0);
     let scale = dpi_scale_at(center.0, center.1);
@@ -479,7 +501,7 @@ fn panel_bounds(cx: &mut App) -> Bounds<Pixels> {
         })
         .or_else(|| cx.primary_display());
     let Some(disp) = disp else {
-        return fallback_bounds_win(cx);
+        return fallback_bounds_win(cx, target_h);
     };
     // 工作区（排除任务栏）
     let vis = disp.visible_bounds();
@@ -492,14 +514,14 @@ fn panel_bounds(cx: &mut App) -> Bounds<Pixels> {
     let y = if iy <= vy + 2.0 {
         vy + ih + 6.0
     } else {
-        vy + vh - VIEW_HOME_H - 6.0
+        vy + vh - target_h - 6.0
     };
     eprintln!(
         "[statbar] 托盘图标 rect=({ix:.0},{iy:.0} {iw:.0}x{ih:.0}) 缩放={scale:.2} 工作区=({vx:.0},{vy:.0} {vw:.0}x{vh:.0}) → 面板 ({x:.0},{y:.0})"
     );
     Bounds {
         origin: point(px(x), px(y)),
-        size: size(px(PANEL_W), px(VIEW_HOME_H)),
+        size: size(px(PANEL_W), px(target_h)),
     }
 }
 
@@ -528,19 +550,19 @@ fn dpi_scale_at(phys_x: f64, phys_y: f64) -> f64 {
 
 /// Windows 回退位置：主显示器工作区右下角（常见底部任务栏的正上方）
 #[cfg(target_os = "windows")]
-fn fallback_bounds_win(cx: &mut App) -> Bounds<Pixels> {
+fn fallback_bounds_win(cx: &mut App, target_h: f32) -> Bounds<Pixels> {
     let Some(disp) = cx.primary_display() else {
         return Bounds {
             origin: point(px(0.0), px(0.0)),
-            size: size(px(PANEL_W), px(VIEW_HOME_H)),
+            size: size(px(PANEL_W), px(target_h)),
         };
     };
     let vis = disp.visible_bounds();
     let x = vis.origin.x.as_f32() + vis.size.width.as_f32() - PANEL_W - 8.0;
-    let y = vis.origin.y.as_f32() + vis.size.height.as_f32() - VIEW_HOME_H - 8.0;
+    let y = vis.origin.y.as_f32() + vis.size.height.as_f32() - target_h - 8.0;
     Bounds {
         origin: point(px(x), px(y)),
-        size: size(px(PANEL_W), px(VIEW_HOME_H)),
+        size: size(px(PANEL_W), px(target_h)),
     }
 }
 
@@ -555,7 +577,7 @@ fn primary_screen_height(mtm: MainThreadMarker) -> Option<f64> {
 
 /// 回退位置：主屏右上角、紧贴状态栏下方
 #[cfg(target_os = "macos")]
-fn fallback_bounds(mtm: MainThreadMarker) -> Bounds<Pixels> {
+fn fallback_bounds(mtm: MainThreadMarker, target_h: f32) -> Bounds<Pixels> {
     let frame = primary_screen_frame(mtm)
         .or_else(|| NSScreen::mainScreen(mtm).map(|s| s.frame()));
     let (scr_x, scr_w) = frame
@@ -563,7 +585,7 @@ fn fallback_bounds(mtm: MainThreadMarker) -> Bounds<Pixels> {
         .unwrap_or((0.0, 1440.0));
     Bounds {
         origin: point(px((scr_x + scr_w - PANEL_W as f64 - 8.0) as f32), px(4.0)),
-        size: size(px(PANEL_W), px(VIEW_HOME_H)),
+        size: size(px(PANEL_W), px(target_h)),
     }
 }
 

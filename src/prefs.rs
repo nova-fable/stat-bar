@@ -2,6 +2,7 @@
 //! 后端按平台：macOS 走 NSUserDefaults；Windows 走 %APPDATA% 下的键值文本文件。
 //! 公开接口在两个平台上完全一致。
 
+use crate::fmt::SpeedUnit;
 use crate::i18n::LangChoice;
 use crate::ui::{PanelSkin, ThemeChoice};
 
@@ -13,15 +14,17 @@ const KEY_SKIN_ALPHA: &str = "skinAlpha";
 const KEY_THEME_CHOICE: &str = "themeChoice";
 /// 语言选择（0 跟随系统 / 1 中文 / 2 English）
 const KEY_LANG_CHOICE: &str = "langChoice";
+/// 速率单位（0 字节每秒 / 1 比特每秒）
+const KEY_SPEED_UNIT: &str = "speedUnit";
 
 /// macOS 后端：NSUserDefaults（原实现，逻辑不变）
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::{KEY_LANG_CHOICE, KEY_SKIN_ALPHA, KEY_SKIN_BASE, KEY_THEME_CHOICE};
+    use super::{KEY_LANG_CHOICE, KEY_SKIN_ALPHA, KEY_SKIN_BASE, KEY_SPEED_UNIT, KEY_THEME_CHOICE};
     use objc2_foundation::{NSUserDefaults, NSString};
-    use std::ffi::c_long;
 
-    type NSInteger = c_long;
+    /// objc2 0.6 的 NSInteger 是 isize（64 位平台为 8 字节）
+    type NSInteger = isize;
 
     /// 键是否存在
     fn has(key: &str) -> bool {
@@ -66,6 +69,10 @@ mod imp {
         has(KEY_LANG_CHOICE).then(|| int(KEY_LANG_CHOICE) as i64)
     }
 
+    pub(super) fn raw_speed_unit() -> Option<i64> {
+        has(KEY_SPEED_UNIT).then(|| int(KEY_SPEED_UNIT) as i64)
+    }
+
     pub(super) fn save_skin(base: i64, alpha: f64) {
         set_int(KEY_SKIN_BASE, base as NSInteger);
         set_double(KEY_SKIN_ALPHA, alpha);
@@ -77,6 +84,10 @@ mod imp {
 
     pub(super) fn save_lang_choice(index: i64) {
         set_int(KEY_LANG_CHOICE, index as NSInteger);
+    }
+
+    pub(super) fn save_speed_unit(index: i64) {
+        set_int(KEY_SPEED_UNIT, index as NSInteger);
     }
 }
 
@@ -151,6 +162,10 @@ mod imp {
         get(super::KEY_LANG_CHOICE).and_then(|v| v.parse().ok())
     }
 
+    pub(super) fn raw_speed_unit() -> Option<i64> {
+        get(super::KEY_SPEED_UNIT).and_then(|v| v.parse().ok())
+    }
+
     pub(super) fn save_skin(base: i64, alpha: f64) {
         set(super::KEY_SKIN_BASE, base.to_string());
         set(super::KEY_SKIN_ALPHA, format!("{alpha:.4}"));
@@ -163,9 +178,13 @@ mod imp {
     pub(super) fn save_lang_choice(index: i64) {
         set(super::KEY_LANG_CHOICE, index.to_string());
     }
+
+    pub(super) fn save_speed_unit(index: i64) {
+        set(super::KEY_SPEED_UNIT, index.to_string());
+    }
 }
 
-use imp::{raw_lang_choice, raw_skin_alpha, raw_skin_base, raw_theme_choice};
+use imp::{raw_lang_choice, raw_skin_alpha, raw_skin_base, raw_speed_unit, raw_theme_choice};
 
 /// 启动时读回底色与透明度；键缺失时返回 None（保持内置默认）
 pub(crate) fn load_skin() -> Option<PanelSkin> {
@@ -193,6 +212,24 @@ pub(crate) fn load_lang_choice() -> Option<LangChoice> {
         2 => Some(LangChoice::En),
         _ => None,
     }
+}
+
+/// 启动时读回速率单位；键缺失或值非法返回 None
+pub(crate) fn load_speed_unit() -> Option<SpeedUnit> {
+    match raw_speed_unit()? {
+        0 => Some(SpeedUnit::Bytes),
+        1 => Some(SpeedUnit::Bits),
+        _ => None,
+    }
+}
+
+/// 保存速率单位（测速视图切换时调用）
+pub(crate) fn save_speed_unit(unit: SpeedUnit) {
+    let index: i64 = match unit {
+        SpeedUnit::Bytes => 0,
+        SpeedUnit::Bits => 1,
+    };
+    imp::save_speed_unit(index);
 }
 
 /// 保存语言选择（设置切换时调用）
