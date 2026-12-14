@@ -2,9 +2,16 @@
 //! 后端按平台：macOS 走 NSUserDefaults；Windows 走 %APPDATA% 下的键值文本文件。
 //! 公开接口在两个平台上完全一致。
 
+use std::sync::Mutex;
+
 use crate::fmt::SpeedUnit;
-use crate::i18n::LangChoice;
+use crate::i18n::{LangChoice, tr};
 use crate::ui::{PanelSkin, ThemeChoice};
+
+use imp::{
+    raw_alerts, raw_hist_window, raw_lang_choice, raw_pinned, raw_skin_alpha, raw_skin_base,
+    raw_speed_unit, raw_status_items, raw_theme_choice,
+};
 
 /// 底色（0xRRGGBB 打包整数）
 const KEY_SKIN_BASE: &str = "skinBase";
@@ -16,11 +23,22 @@ const KEY_THEME_CHOICE: &str = "themeChoice";
 const KEY_LANG_CHOICE: &str = "langChoice";
 /// 速率单位（0 字节每秒 / 1 比特每秒）
 const KEY_SPEED_UNIT: &str = "speedUnit";
+/// 菜单栏 / 托盘显示项位掩码（见 `StatusItems`）
+const KEY_STATUS_ITEMS: &str = "statusItems";
+/// 趋势历史窗口（0 两分钟 / 1 十分钟 / 2 三十分钟）
+const KEY_HIST_WINDOW: &str = "histWindow";
+/// 阈值告警通知开关（0 关 / 1 开）
+const KEY_ALERTS: &str = "alertsOn";
+/// 关注名单（进程名关键词，逗号分隔）
+const KEY_PINNED: &str = "pinnedProcs";
 
 /// macOS 后端：NSUserDefaults（原实现，逻辑不变）
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::{KEY_LANG_CHOICE, KEY_SKIN_ALPHA, KEY_SKIN_BASE, KEY_SPEED_UNIT, KEY_THEME_CHOICE};
+    use super::{
+        KEY_ALERTS, KEY_HIST_WINDOW, KEY_LANG_CHOICE, KEY_PINNED, KEY_SKIN_ALPHA, KEY_SKIN_BASE,
+        KEY_SPEED_UNIT, KEY_STATUS_ITEMS, KEY_THEME_CHOICE,
+    };
     use objc2_foundation::{NSUserDefaults, NSString};
 
     /// objc2 0.6 的 NSInteger 是 isize（64 位平台为 8 字节）
@@ -71,6 +89,46 @@ mod imp {
 
     pub(super) fn raw_speed_unit() -> Option<i64> {
         has(KEY_SPEED_UNIT).then(|| int(KEY_SPEED_UNIT) as i64)
+    }
+
+    pub(super) fn raw_status_items() -> Option<i64> {
+        has(KEY_STATUS_ITEMS).then(|| int(KEY_STATUS_ITEMS) as i64)
+    }
+
+    pub(super) fn raw_hist_window() -> Option<i64> {
+        has(KEY_HIST_WINDOW).then(|| int(KEY_HIST_WINDOW) as i64)
+    }
+
+    pub(super) fn raw_alerts() -> Option<i64> {
+        has(KEY_ALERTS).then(|| int(KEY_ALERTS) as i64)
+    }
+
+    pub(super) fn raw_pinned() -> Option<String> {
+        NSUserDefaults::standardUserDefaults()
+            .stringForKey(&NSString::from_str(KEY_PINNED))
+            .map(|s| s.to_string())
+    }
+
+    pub(super) fn save_status_items(mask: i64) {
+        set_int(KEY_STATUS_ITEMS, mask as NSInteger);
+    }
+
+    pub(super) fn save_hist_window(index: i64) {
+        set_int(KEY_HIST_WINDOW, index as NSInteger);
+    }
+
+    pub(super) fn save_alerts(on: bool) {
+        set_int(KEY_ALERTS, on as NSInteger);
+    }
+
+    pub(super) fn save_pinned(list: &str) {
+        // SAFETY: 参数均为有效的 NSString，NSUserDefaults 在主线程之外同样可安全写入
+        unsafe {
+            NSUserDefaults::standardUserDefaults().setObject_forKey(
+                Some(&NSString::from_str(list)),
+                &NSString::from_str(KEY_PINNED),
+            );
+        }
     }
 
     pub(super) fn save_skin(base: i64, alpha: f64) {
@@ -166,6 +224,38 @@ mod imp {
         get(super::KEY_SPEED_UNIT).and_then(|v| v.parse().ok())
     }
 
+    pub(super) fn raw_status_items() -> Option<i64> {
+        get(super::KEY_STATUS_ITEMS).and_then(|v| v.parse().ok())
+    }
+
+    pub(super) fn raw_hist_window() -> Option<i64> {
+        get(super::KEY_HIST_WINDOW).and_then(|v| v.parse().ok())
+    }
+
+    pub(super) fn raw_alerts() -> Option<i64> {
+        get(super::KEY_ALERTS).and_then(|v| v.parse().ok())
+    }
+
+    pub(super) fn raw_pinned() -> Option<String> {
+        get(super::KEY_PINNED)
+    }
+
+    pub(super) fn save_status_items(mask: i64) {
+        set(super::KEY_STATUS_ITEMS, mask.to_string());
+    }
+
+    pub(super) fn save_hist_window(index: i64) {
+        set(super::KEY_HIST_WINDOW, index.to_string());
+    }
+
+    pub(super) fn save_alerts(on: bool) {
+        set(super::KEY_ALERTS, (on as i64).to_string());
+    }
+
+    pub(super) fn save_pinned(list: &str) {
+        set(super::KEY_PINNED, list.to_string());
+    }
+
     pub(super) fn save_skin(base: i64, alpha: f64) {
         set(super::KEY_SKIN_BASE, base.to_string());
         set(super::KEY_SKIN_ALPHA, format!("{alpha:.4}"));
@@ -184,7 +274,133 @@ mod imp {
     }
 }
 
-use imp::{raw_lang_choice, raw_skin_alpha, raw_skin_base, raw_speed_unit, raw_theme_choice};
+/// 菜单栏（macOS）/ 托盘提示（Windows）的显示项
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusKind {
+    Cpu,
+    Mem,
+    Net,
+    Disk,
+}
+
+impl StatusKind {
+    /// 设置页开关的展示顺序（也是菜单栏从左到右的绘制顺序）
+    pub const ALL: [StatusKind; 4] = [Self::Cpu, Self::Mem, Self::Net, Self::Disk];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cpu => tr("CPU 趋势", "CPU trend"),
+            Self::Mem => tr("内存条", "Memory bar"),
+            Self::Net => tr("网速", "Network"),
+            Self::Disk => tr("磁盘 IO", "Disk I/O"),
+        }
+    }
+
+    fn bit(self) -> u8 {
+        1 << (self as u8)
+    }
+}
+
+/// 显示项集合（位掩码）：至少保留一项，全部取消时不接受
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatusItems(u8);
+
+impl StatusItems {
+    /// 默认：CPU 趋势 + 内存条 + 网速（磁盘 IO 需要用户主动开启）
+    pub const DEFAULT: StatusItems = StatusItems(0b0111);
+
+    pub fn has(self, kind: StatusKind) -> bool {
+        self.0 & kind.bit() != 0
+    }
+
+    /// 切换一项；会导致全部取消的操作返回 None（拒绝而非静默回退）
+    pub fn with(self, kind: StatusKind, on: bool) -> Option<Self> {
+        let mask = if on {
+            self.0 | kind.bit()
+        } else {
+            self.0 & !kind.bit()
+        };
+        (mask != 0).then_some(StatusItems(mask))
+    }
+
+    /// 按展示顺序列出已开启的项
+    pub fn enabled(self) -> impl Iterator<Item = StatusKind> {
+        StatusKind::ALL.into_iter().filter(move |k| self.has(*k))
+    }
+}
+
+static STATUS_ITEMS: Mutex<StatusItems> = Mutex::new(StatusItems::DEFAULT);
+static ALERTS_ON: Mutex<bool> = Mutex::new(true);
+static PINNED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// 当前的状态栏 / 托盘显示项
+pub fn status_items() -> StatusItems {
+    *STATUS_ITEMS.lock().unwrap()
+}
+
+/// 设置并持久化显示项
+pub fn set_status_items(items: StatusItems) {
+    *STATUS_ITEMS.lock().unwrap() = items;
+    imp::save_status_items(items.0 as i64);
+}
+
+/// 阈值告警通知是否开启
+pub fn alerts_on() -> bool {
+    *ALERTS_ON.lock().unwrap()
+}
+
+/// 设置并持久化告警通知开关
+pub fn set_alerts_on(on: bool) {
+    *ALERTS_ON.lock().unwrap() = on;
+    imp::save_alerts(on);
+}
+
+/// 关注名单（进程名关键词，小写）
+pub fn pinned() -> Vec<String> {
+    PINNED.lock().unwrap().clone()
+}
+
+/// 设置并持久化关注名单（关键词小写、去空白与重复，用逗号分隔存储）
+pub fn set_pinned(list: Vec<String>) {
+    let mut out: Vec<String> = Vec::new();
+    for k in list.iter().map(|k| k.trim().to_lowercase()) {
+        if !k.is_empty() && !out.contains(&k) {
+            out.push(k);
+        }
+    }
+    imp::save_pinned(&out.join(","));
+    *PINNED.lock().unwrap() = out;
+}
+
+/// 启动装配：恢复显示项、告警开关与关注名单（历史窗口由 sampler 在其自身启动时读取）
+pub(crate) fn init_runtime() {
+    if let Some(mask) = raw_status_items().and_then(|m| u8::try_from(m).ok()) {
+        if mask != 0 && mask < 0b1_0000 {
+            *STATUS_ITEMS.lock().unwrap() = StatusItems(mask);
+        }
+    }
+    if let Some(v) = raw_alerts() {
+        *ALERTS_ON.lock().unwrap() = v != 0;
+    }
+    if let Some(s) = raw_pinned() {
+        let list = s
+            .split(',')
+            .map(|k| k.trim().to_lowercase())
+            .filter(|k| !k.is_empty())
+            .collect();
+        *PINNED.lock().unwrap() = list;
+    }
+}
+
+/// 历史窗口选项的下标（0 两分钟 / 1 十分钟 / 2 三十分钟）；未设置或非法返回 None
+pub(crate) fn load_hist_window() -> Option<usize> {
+    raw_hist_window().and_then(|v| usize::try_from(v).ok()).filter(|v| *v < 3)
+}
+
+/// 保存历史窗口选项下标
+pub(crate) fn save_hist_window(index: usize) {
+    imp::save_hist_window(index as i64);
+}
 
 /// 启动时读回底色与透明度；键缺失时返回 None（保持内置默认）
 pub(crate) fn load_skin() -> Option<PanelSkin> {

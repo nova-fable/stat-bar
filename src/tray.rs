@@ -14,14 +14,23 @@ use std::time::{Duration, Instant};
 use image::{Rgba, RgbaImage};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use windows::core::GUID;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_GUID, NIF_INFO, NIIF_INFO, NIM_MODIFY, NOTIFYICONDATAW,
+};
 
 use crate::app::PanelCmd;
 use crate::fmt::fmt_speed;
 use crate::i18n::tr;
+use crate::prefs::{self, StatusKind};
 use crate::sampler;
 
 /// 托盘图标缓冲边长（32pt @2x，由系统按 DPI 缩到托盘位图尺寸）
 const ICON_PX: u32 = 64;
+
+/// 托盘图标的固定 GUID：气泡通知按 GUID 定位图标（不依赖 tray-icon 内部的自增 uID）
+const TRAY_GUID: u128 = 0x6b1e_0c4a_93d2_4f7e_8a51_c2d9_0e37_b8f4;
 
 thread_local! {
     /// 托盘句柄长期持有：Windows 上 drop TrayIcon 会立即移除托盘图标
@@ -115,6 +124,7 @@ pub fn setup(t0: Instant) {
         // 左键发 Click 事件（由上方 handler 转 Toggle），右键才弹菜单
         .with_menu_on_left_click(false)
         .with_menu(Box::new(menu))
+        .with_guid(TRAY_GUID)
         .with_tooltip(tooltip);
     // 首帧占位图标（空趋势 + 空内存条），采样循环启动后立即被真实数据覆盖
     if let Some(icon) = tray_icon_image(&Vec::new(), &snap) {
@@ -153,16 +163,53 @@ pub fn refresh() {
     });
 }
 
-/// tooltip：CPU / 内存占比 + 收发速率（单行，Windows 托盘 tooltip 有长度上限）
+/// 托盘气泡通知（Shell_NotifyIconW + NIF_INFO）。须在主线程调用（与 TRAY 同线程）；
+/// 托盘未就绪时静默忽略。以 NIF_GUID 按 TRAY_GUID 定位图标（uID 不参与定位，保持 0）。
+pub fn notify(title: &str, body: &str) {
+    TRAY.with(|cell| {
+        let guard = cell.borrow();
+        let Some(tray) = guard.as_ref() else {
+            return;
+        };
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: HWND(tray.window_handle().cast()),
+            uFlags: NIF_INFO | NIF_GUID,
+            guidItem: GUID::from_u128(TRAY_GUID),
+            dwInfoFlags: NIIF_INFO,
+            ..Default::default()
+        };
+        copy_utf16(&mut nid.szInfoTitle, title);
+        copy_utf16(&mut nid.szInfo, body);
+        // SAFETY: nid 在调用期间有效；字段均为定长缓冲内的 UTF-16，hWnd 来自仍存活的托盘窗口
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+    });
+}
+
+/// 按定长 UTF-16 缓冲写入字符串：超长截断，末尾保留 NUL（缓冲初始即全零）
+fn copy_utf16(dst: &mut [u16], s: &str) {
+    for (d, u) in dst.iter_mut().zip(s.encode_utf16().take(dst.len() - 1)) {
+        *d = u;
+    }
+}
+
+/// tooltip：按设置勾选的显示项拼接（单行，Windows 托盘 tooltip 有长度上限）
 fn tooltip_text(snap: &sampler::Snapshot) -> String {
-    format!(
-        "StatBar  CPU {:.0}% · {} {:.0}% · ↓{} ↑{}",
-        snap.cpu,
-        tr("内存", "Memory"),
-        snap.mem_pct,
-        fmt_speed(snap.rx),
-        fmt_speed(snap.tx)
-    )
+    let parts: Vec<String> = prefs::status_items()
+        .enabled()
+        .map(|k| match k {
+            StatusKind::Cpu => format!("CPU {:.0}%", snap.cpu),
+            StatusKind::Mem => format!("{} {:.0}%", tr("内存", "Memory"), snap.mem_pct),
+            StatusKind::Net => format!("↓{} ↑{}", fmt_speed(snap.rx), fmt_speed(snap.tx)),
+            StatusKind::Disk => format!(
+                "{} ↓{} ↑{}",
+                tr("磁盘", "Disk"),
+                fmt_speed(snap.disk_read),
+                fmt_speed(snap.disk_write)
+            ),
+        })
+        .collect();
+    format!("StatBar  {}", parts.join(" · "))
 }
 
 // ---------- 图标软件渲染 ----------
@@ -183,7 +230,15 @@ fn tray_icon_image(cpu: &[f32], snap: &sampler::Snapshot) -> Option<tray_icon::I
     // ---- 上半：CPU 迷你趋势框 + 折线 ----
     let (top, bottom, left, right) = (6, 34, 2, ICON_PX as i32 - 3);
     rect_frame(&mut img, left, top, right, bottom, FRAME);
-    polyline(&mut img, cpu, left + 2, right - 2, top + 2, bottom - 2, CPU_LINE);
+    polyline(
+        &mut img,
+        cpu,
+        left + 2,
+        right - 2,
+        top + 2,
+        bottom - 2,
+        CPU_LINE,
+    );
 
     // ---- 下半：内存横向堆叠条（自左向右 内核/提交/分页池/可用）----
     let (bar_top, bar_bottom) = (42, 58);
@@ -239,7 +294,15 @@ fn rect_frame(img: &mut RgbaImage, x0: i32, y0: i32, x1: i32, y1: i32, c: Rgba<u
 }
 
 /// 折线（Bresenham，2px 粗）：数据值 0..100 映射到 [ytop, ybot]
-fn polyline(img: &mut RgbaImage, data: &[f32], x0: i32, x1: i32, ytop: i32, ybot: i32, c: Rgba<u8>) {
+fn polyline(
+    img: &mut RgbaImage,
+    data: &[f32],
+    x0: i32,
+    x1: i32,
+    ytop: i32,
+    ybot: i32,
+    c: Rgba<u8>,
+) {
     let n = data.len();
     if n < 2 {
         return;

@@ -1,5 +1,4 @@
 /// 数值格式化工具。
-
 use std::sync::Mutex;
 
 /// 速率单位族：字节每秒（B/s、MB/s）或比特每秒（bps、Mbps）。
@@ -105,7 +104,6 @@ pub fn fmt_rate(bytes_per_sec: f64) -> String {
     format!("{} {symbol}", fmt_quantity(value))
 }
 
-
 /// 数值缩写：≥100 取整，否则一位小数（仪表盘与列表上更整洁）
 pub fn fmt_quantity(value: f64) -> String {
     if value >= 100.0 {
@@ -141,6 +139,25 @@ pub fn fmt_delay(ms: f64) -> String {
         format!("{:.1} s", ms / 1000.0)
     } else {
         format!("{:.0} ms", ms)
+    }
+}
+
+/// 进程运行时长：按量级取两段（如 3d 4h / 2h 15m / 15m 03s / 42s）
+pub fn fmt_uptime(secs: u64) -> String {
+    let (d, h, m, s) = (
+        secs / 86_400,
+        secs % 86_400 / 3600,
+        secs % 3600 / 60,
+        secs % 60,
+    );
+    if d > 0 {
+        format!("{d}d {h}h")
+    } else if h > 0 {
+        format!("{h}h {m:02}m")
+    } else if m > 0 {
+        format!("{m}m {s:02}s")
+    } else {
+        format!("{s}s")
     }
 }
 
@@ -196,6 +213,14 @@ mod tests {
         assert_eq!(nice_max(1.2), 2.0);
         assert_eq!(nice_max(0.0), 0.0);
         assert_eq!(nice_max(-5.0), 0.0);
+    }
+
+    #[test]
+    fn uptime_keeps_two_most_significant_units() {
+        assert_eq!(fmt_uptime(42), "42s");
+        assert_eq!(fmt_uptime(3 * 60 + 3), "3m 03s");
+        assert_eq!(fmt_uptime(2 * 3600 + 15 * 60), "2h 15m");
+        assert_eq!(fmt_uptime(3 * 86_400 + 4 * 3600 + 59), "3d 4h");
     }
 
     #[test]

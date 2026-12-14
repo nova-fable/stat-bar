@@ -11,19 +11,24 @@
 //! - `thermal`（macOS）/ 同名空实现（其他平台）：温度读取（HID 温度传感器）
 //!
 //! 运行：cargo run --release
-//! 调试：--open-panel / --open-settings / --open-cpu / --open-net / --open-disk / --open-speed
+//! 调试：--open-panel / --open-settings / --open-cpu / --open-mem / --open-net / --open-disk / --open-speed
+//! 数据出口：--dump-json [--ticks N]（采 N 轮后把快照与历史以 JSON 打到 stdout 并退出，不启动界面）
+//! 开机自启：--autostart [on|off]（设置或查询当前用户的开机自启，然后退出）
 
 #[cfg(target_os = "macos")]
 mod status_item;
 #[cfg(target_os = "windows")]
 mod tray;
 
+mod alert;
 mod app;
+mod autostart;
 mod fmt;
 mod i18n;
 mod icons;
 mod platform;
 mod prefs;
+mod process_ctl;
 mod sampler;
 // 测速 / 温度是 macOS 专有能力：其他平台挂同名空实现，UI 层照常调用、不写 cfg
 #[cfg(target_os = "macos")]
@@ -47,7 +52,65 @@ use gpui_kit::App;
 use app::PanelCmd;
 use ui::{Resource, View};
 
+/// `--dump-json [--ticks N]`：无界面采样 N 轮（默认 2 轮，首轮为 CPU 差分基线），打印 JSON 后退出
+fn dump_json(args: &[String]) {
+    let ticks = args
+        .iter()
+        .position(|a| a == "--ticks")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(2)
+        .max(1);
+    for i in 0..ticks {
+        if i > 0 {
+            std::thread::sleep(std::time::Duration::from_secs_f64(sampler::TICK_SECS));
+        }
+        sampler::tick();
+    }
+    println!(
+        "{}",
+        sampler::dump_json(
+            &sampler::snapshot(),
+            &sampler::hist(),
+            &sampler::core_usage(),
+            &sampler::volumes()
+        )
+    );
+}
+
+/// `--autostart [on|off]`：无参数打印开机自启状态，带参数设置后退出（不启动界面）
+fn autostart_cli(args: &[String]) {
+    let on = match args.get(1).map(String::as_str) {
+        None => {
+            println!(
+                "autostart: {}",
+                if autostart::is_enabled() { "on" } else { "off" }
+            );
+            return;
+        }
+        Some("on") => true,
+        Some("off") => false,
+        Some(_) => {
+            eprintln!("用法 / usage: --autostart [on|off]");
+            return;
+        }
+    };
+    match autostart::set_enabled(on) {
+        Ok(()) => println!("autostart: {}", if on { "on" } else { "off" }),
+        Err(e) => eprintln!("autostart failed: {e}"),
+    }
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--dump-json") {
+        dump_json(&args);
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--autostart") {
+        autostart_cli(&args[i..]);
+        return;
+    }
     let t0 = Instant::now();
     let app = gpui_kit::application()
         // 托盘常驻应用：面板收起后不能退出进程（非 macOS 平台默认最后一个窗口
@@ -63,6 +126,10 @@ fn main() {
         i18n::init();
         fmt::init_speed_unit();
         ui::init_theme(cx);
+        prefs::init_runtime();
+        if let Some(i) = prefs::load_hist_window() {
+            sampler::set_hist_window(i);
+        }
 
         // 桥接循环：收到图标点击事件 → 在 GPUI 主线程切换面板。空闲时零唤醒。
         let (tx, rx) = async_channel::unbounded::<PanelCmd>();
@@ -102,10 +169,11 @@ fn main() {
         .detach();
 
         // 调试：延迟打开面板并可选切换到指定视图
-        let args: Vec<String> = std::env::args().collect();
         let want = |name: &str| args.iter().any(|a| a == name);
         let target = if want("--open-cpu") {
             Some(View::Detail(Resource::Cpu))
+        } else if want("--open-mem") {
+            Some(View::Detail(Resource::Memory))
         } else if want("--open-net") {
             Some(View::Detail(Resource::Network))
         } else if want("--open-speed") {

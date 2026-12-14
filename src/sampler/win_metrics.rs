@@ -10,6 +10,9 @@
 use std::cell::RefCell;
 use std::time::Instant;
 
+use windows::Wdk::System::SystemInformation::{
+    NtQuerySystemInformation, SystemProcessInformation, SystemProcessorPerformanceInformation,
+};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, NTSTATUS};
 use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -17,9 +20,8 @@ use windows::Win32::System::Threading::{
     GetProcessIoCounters, GetSystemTimes, OpenProcess, IO_COUNTERS,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
 
-use super::VmMemory;
+use super::{MemExtra, VmMemory};
 
 thread_local! {
     /// 上一轮 CPU tick 基线（user / kernel / idle），差分出用户态与系统态占比
@@ -33,25 +35,26 @@ thread_local! {
 /// 首轮无基线返回 (0.0, 0.0)，与进程明细的热身逻辑一致。
 pub(crate) fn cpu_usage_split() -> (f32, f32) {
     unsafe {
-        let (mut idle, mut kernel, mut user) =
-            (FILETIME::default(), FILETIME::default(), FILETIME::default());
+        let (mut idle, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
         if GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).is_err() {
             return (0.0, 0.0);
         }
-        let ticks = [filetime_ticks(&user), filetime_ticks(&kernel), filetime_ticks(&idle)];
+        let ticks = [
+            filetime_ticks(&user),
+            filetime_ticks(&kernel),
+            filetime_ticks(&idle),
+        ];
         let Some(prev) = CPU_TICKS_PREV.with(|c| c.borrow_mut().replace(ticks)) else {
             return (0.0, 0.0);
         };
         let d = |i: usize| ticks[i].saturating_sub(prev[i]);
         let (user, kernel, idle) = (d(0), d(1), d(2));
         let sys = kernel.saturating_sub(idle);
-        let total = user + sys + idle;
-        if total == 0 {
-            return (0.0, 0.0);
-        }
-        let user_pct = user as f32 / total as f32 * 100.0;
-        let sys_pct = sys as f32 / total as f32 * 100.0;
-        (user_pct, sys_pct)
+        super::cpu_split_pct(user, sys, idle)
     }
 }
 
@@ -87,10 +90,7 @@ pub(crate) fn vm_memory(_total_bytes: u64) -> VmMemory {
         let page = pi.PageSize as u64;
         m.wired = pi.KernelNonpaged as u64 * page;
         m.compressed = pi.KernelPaged as u64 * page;
-        m.active = pi
-            .CommitTotal
-            .saturating_sub(pi.KernelPaged) as u64
-            * page;
+        m.active = pi.CommitTotal.saturating_sub(pi.KernelPaged) as u64 * page;
     }
     m
 }
@@ -194,3 +194,70 @@ pub(crate) unsafe fn proc_disk_io(pid: u32) -> Option<(u64, u64)> {
 
 /// Windows 无每进程网速的轻量来源（需 ETW），网络明细由 sampler 直接用网卡速率填充
 pub(crate) fn ensure_net_monitor() {}
+
+thread_local! {
+    /// 每核上一轮基线（busy 累计 / total 累计），差分出每核忙碌占比
+    static CORE_TICKS_PREV: RefCell<Option<Vec<(u64, u64)>>> = const { RefCell::new(None) };
+}
+
+/// 交换空间：Windows 的页面文件口径与 macOS 不等价且难以准确拆分，本版不显示（None）。
+/// 内存压力：GetPerformanceInfo 的提交余量（CommitTotal / CommitLimit）。
+pub(crate) fn mem_extra() -> MemExtra {
+    let mut pi = PERFORMANCE_INFORMATION {
+        cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
+        ..Default::default()
+    };
+    let pressure = unsafe { GetPerformanceInfo(&mut pi, pi.cb) }
+        .ok()
+        .and_then(|_| {
+            let page = pi.PageSize as u64;
+            super::pressure_from_commit(pi.CommitTotal as u64 * page, pi.CommitLimit as u64 * page)
+        });
+    MemExtra {
+        pressure,
+        ..Default::default()
+    }
+}
+
+/// Windows 无 NSProcessInfo 热压力等价物，不显示
+pub(crate) fn thermal_state() -> Option<super::ThermalState> {
+    None
+}
+
+/// 每核忙碌占比（%）：NtQuerySystemInformation(SystemProcessorPerformanceInformation)。
+/// 每核条目 48 字节：IdleTime / KernelTime（含空闲）/ UserTime，偏移 0 / 8 / 16。
+/// 首轮无基线返回空。
+pub(crate) fn per_core_split() -> Vec<f32> {
+    const ENTRY: usize = 48;
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut buf = vec![0u8; cores * ENTRY];
+    let mut ret: u32 = 0;
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SystemProcessorPerformanceInformation,
+            buf.as_mut_ptr().cast(),
+            buf.len() as u32,
+            &mut ret,
+        )
+    };
+    if status.0 != 0 {
+        return Vec::new();
+    }
+    let cur: Vec<(u64, u64)> = buf
+        .chunks_exact(ENTRY)
+        .map(|e| {
+            let rd = |off: usize| u64::from_le_bytes(e[off..off + 8].try_into().unwrap());
+            let (idle, kernel, user) = (rd(0), rd(8), rd(16));
+            // 内核时间含空闲：忙碌 = 内核 + 用户 − 空闲
+            (user + kernel - idle, user + kernel)
+        })
+        .collect();
+    let prev = CORE_TICKS_PREV.with(|c| c.borrow_mut().replace(cur.clone()));
+    let Some(prev) = prev.filter(|p| p.len() == cur.len()) else {
+        return Vec::new();
+    };
+    cur.iter()
+        .zip(prev.iter())
+        .map(|(c, p)| super::busy_pct(c.0.saturating_sub(p.0), c.1.saturating_sub(p.1)))
+        .collect()
+}

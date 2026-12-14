@@ -2,6 +2,7 @@
 
 mod detail;
 mod home;
+mod procs;
 mod settings;
 mod speedtest;
 
@@ -12,6 +13,7 @@ use gpui_kit::{
     IntoElement, KeyDownEvent, ParentElement, PathBuilder, Pixels, Point, Render, SharedString,
     Styled, Subscription, Window, canvas, div, point, px, rgb,
 };
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 
 use gpui_kit::component::Icon;
@@ -238,6 +240,10 @@ pub struct PanelView {
     _appearance_sub: Subscription,
     /// 窗口激活变化监听：失焦即收起
     _activation_sub: Subscription,
+    /// 进程搜索框文本变化监听
+    _search_sub: Subscription,
+    /// 进程明细交互状态（搜索 / 排序 / 选中 / 结束确认）
+    procs: procs::ProcUi,
 }
 
 impl PanelView {
@@ -295,6 +301,15 @@ impl PanelView {
             }
         })
         .detach();
+        // 进程搜索框：输入变化即刷新列表（只过滤已采样明细，不触发额外枚举）
+        let search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr("搜索进程名 / PID", "Search name / PID"))
+        });
+        let _search_sub = cx.subscribe(&search, |_, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         // 初始视图的资源绑定（new 不经过 apply_view）
         bind_view_resources(view);
         Self {
@@ -304,6 +319,8 @@ impl PanelView {
             slider_state,
             _appearance_sub,
             _activation_sub,
+            _search_sub,
+            procs: procs::ProcUi::new(search),
         }
     }
 
@@ -362,7 +379,7 @@ impl Render for PanelView {
         match self.view {
             View::Home => root.child(home::render(cx, &theme, &sampler::snapshot())),
             View::Settings => root.child(settings::render(cx, &theme, &self.slider_state)),
-            View::Detail(r) => root.child(detail::render(cx, &theme, r, &sampler::snapshot())),
+            View::Detail(r) => root.child(detail::render(cx, &theme, r, &sampler::snapshot(), &self.procs)),
             View::SpeedTest => root.child(speedtest::render(cx, &theme)),
         }
     }

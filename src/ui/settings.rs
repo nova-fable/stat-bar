@@ -1,18 +1,21 @@
 //! 设置视图：外观（主题模式 / 底色预设 / 透明度）/ 框架信息 / 关于（版本 / 开发者 / 仓库 / 协议）。
 
 use gpui_kit::{
-    Context, Div, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    App, Context, Div, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::component::slider::{Slider, SliderState};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::TabBar;
 use gpui_kit::component::theme::Theme;
 
 use super::{PanelSkin, PanelView, SKIN_DARK_END, SKIN_PRESETS, ThemeChoice, View};
 use crate::app;
 use crate::i18n::{self, LangChoice, tr};
+use crate::prefs::{self, StatusKind};
+use crate::{alert, autostart, platform, sampler};
 
 /// 开发者署名、项目仓库与开源协议（关于卡片展示），以及点击后跳转的页面
 const AUTHOR: &str = "dsjerry";
@@ -165,6 +168,8 @@ pub fn render(
                         ),
                 ),
         )
+        // 监控与提醒：状态栏显示项 / 趋势窗口 / 告警通知 / 开机自启
+        .child(monitoring_card(cx, theme))
         // 框架信息
         .child(
             div()
@@ -296,4 +301,118 @@ fn kv_link_row(
                 .on_click(move |_, _, _| crate::platform::open_url(url))
                 .child(value),
         )
+}
+
+/// 趋势窗口分段选项（与 `sampler::HIST_WINDOWS` 下标一一对应）
+fn hist_labels() -> [&'static str; 3] {
+    [tr("2 分钟", "2 min"), tr("10 分钟", "10 min"), tr("30 分钟", "30 min")]
+}
+
+/// 监控与提醒卡片：状态栏显示项 / 趋势窗口 / 阈值告警通知 / 开机自启
+fn monitoring_card(cx: &mut Context<PanelView>, theme: &Theme) -> impl IntoElement {
+    let items = prefs::status_items();
+    let mut card = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .bg(super::card_bg(theme))
+        .border_1()
+        .border_color(theme.border)
+        .rounded(px(12.))
+        .child(section_title(theme, tr("监控与提醒", "Monitoring & alerts")))
+        .child(super::detail::caption(
+            theme,
+            tr("状态栏显示项（至少保留一项）", "Status bar items (keep at least one)"),
+        ));
+    for kind in StatusKind::ALL {
+        card = card.child(switch_row(
+            theme,
+            SharedString::from(format!("status-{kind:?}")),
+            kind.label(),
+            items.has(kind),
+            cx.listener(move |_, on: &bool, _, cx| {
+                // 拒绝取消最后一项：Switch 由下一轮渲染回弹到勾选状态
+                if let Some(next) = items.with(kind, *on) {
+                    prefs::set_status_items(next);
+                    platform::redraw_status();
+                }
+                cx.notify();
+            }),
+        ));
+    }
+    card = card.child(
+        div()
+            .flex()
+            .justify_between()
+            .items_center()
+            .child(div().text_color(theme.foreground).child(tr("趋势窗口", "Trend window")))
+            .child(
+                TabBar::new("hist-window")
+                    .segmented()
+                    .children(hist_labels())
+                    .selected_index(sampler::hist_window_index())
+                    .on_click(cx.listener(|_, ix: &usize, _, cx| {
+                        sampler::set_hist_window(*ix);
+                        prefs::save_hist_window(*ix);
+                        cx.notify();
+                    })),
+            ),
+    );
+    if alert::DELIVERY_SUPPORTED {
+        let cpu_min = alert::CPU_SUSTAIN_TICKS as f64 * sampler::TICK_SECS / 60.0;
+        card = card
+            .child(switch_row(
+                theme,
+                SharedString::from("alerts"),
+                tr("阈值告警通知", "Threshold alerts"),
+                prefs::alerts_on(),
+                cx.listener(|_, on: &bool, _, cx| {
+                    prefs::set_alerts_on(*on);
+                    cx.notify();
+                }),
+            ))
+            .child(kv_row(
+                theme,
+                tr("触发条件", "Triggers"),
+                format!(
+                    "CPU ≥ {:.0}% {} {:.0} {} · {} · {} < {:.0}%",
+                    alert::CPU_HIGH_PCT,
+                    tr("持续", "for"),
+                    cpu_min,
+                    tr("分钟", "min"),
+                    tr("内存压力严重", "memory critical"),
+                    tr("磁盘剩余", "disk free"),
+                    alert::DISK_FREE_LOW_PCT
+                ),
+            ));
+    }
+    card.child(switch_row(
+        theme,
+        SharedString::from("autostart"),
+        tr("开机自启", "Launch at login"),
+        autostart::is_enabled(),
+        cx.listener(|_, on: &bool, _, cx| {
+            if let Err(e) = autostart::set_enabled(*on) {
+                eprintln!("[statbar] 开机自启设置失败: {e}");
+            }
+            cx.notify();
+        }),
+    ))
+}
+
+/// 开关行：左侧标签，右侧 gpui-kit 开关
+fn switch_row(
+    theme: &Theme,
+    id: SharedString,
+    label: &'static str,
+    checked: bool,
+    on_change: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .justify_between()
+        .items_center()
+        .child(div().text_color(theme.foreground).child(label))
+        .child(Switch::new(id).checked(checked).on_click(on_change))
 }

@@ -21,7 +21,7 @@ gpui-kit = "0.10.0"
 [target.'cfg(target_os = "macos")'.dependencies]
 # AppKit 绑定：状态栏、菜单。特性按用到的类开启
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSString", "NSTimer", "NSGeometry", "NSAttributedString", "NSDictionary", "NSRange", "NSURL", "NSUserDefaults", "NSArray", "NSLocale"] }
+objc2-foundation = { version = "0.3", features = ["NSString", "NSTimer", "NSGeometry", "NSAttributedString", "NSDictionary", "NSRange", "NSURL", "NSUserDefaults", "NSArray", "NSLocale", "NSProcessInfo"] }
 objc2-app-kit = { version = "0.3", features = [
     "NSApplication",
     "NSEvent",
@@ -76,6 +76,7 @@ windows = { version = "0.62", features = [
     "Win32_System_ProcessStatus",
     "Win32_System_SystemInformation",
     "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_HiDpi",
     "Win32_UI_Shell",

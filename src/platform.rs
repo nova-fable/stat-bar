@@ -1,6 +1,18 @@
 //! 平台小门面：系统版本串 / 打开链接 / 原生栈文案（设置视图消费）。
 //! 每个函数按平台给出实现，调用方不感知差异。
 
+/// 显示项变更后重绘状态栏 / 托盘图标（不采样，采样口径保持 2s 节拍）
+#[cfg(target_os = "macos")]
+pub fn redraw_status() {
+    crate::status_item::redraw();
+}
+
+/// 显示项变更后重绘托盘（tray::refresh 只读快照，不触发采样）
+#[cfg(target_os = "windows")]
+pub fn redraw_status() {
+    crate::tray::refresh();
+}
+
 /// 操作系统版本串（设置页「系统」行）
 #[cfg(target_os = "macos")]
 pub fn os_version_string() -> String {

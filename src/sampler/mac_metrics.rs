@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use objc2_core_foundation::{CFDictionary, CFNumber, CFNumberType, CFString};
 
-use super::{NetStat, VmMemory, ACTIVE, NET_STATS};
+use super::{MemExtra, NetStat, VmMemory, ACTIVE, NET_STATS};
 use crate::fmt::fmt_speed;
 
 /// 上一轮 CPU tick 基线（user / system / idle / nice），差分出用户态与系统态占比
@@ -47,13 +47,7 @@ pub(crate) fn cpu_usage_split() -> (f32, f32) {
         };
         let d = |i: usize| ticks[i].saturating_sub(prev[i]);
         let (user, sys, idle, nice) = (d(0), d(1), d(2), d(3));
-        let total = user + nice + sys + idle;
-        if total == 0 {
-            return (0.0, 0.0);
-        }
-        let user_pct = (user + nice) as f32 / total as f32 * 100.0;
-        let sys_pct = sys as f32 / total as f32 * 100.0;
-        (user_pct, sys_pct)
+        super::cpu_split_pct(user + nice, sys, idle)
     }
 }
 
@@ -263,7 +257,11 @@ pub(crate) fn ensure_net_monitor() {
                     rows.push((
                         truncate_name(name, 30),
                         pid,
-                        format!("↓{} ↑{}", fmt_speed(rin as f64 / dt), fmt_speed(rout as f64 / dt)),
+                        format!(
+                            "↓{} ↑{}",
+                            fmt_speed(rin as f64 / dt),
+                            fmt_speed(rout as f64 / dt)
+                        ),
                         rin as f64 + rout as f64,
                     ));
                 }
@@ -297,5 +295,115 @@ fn truncate_name(name: String, max: usize) -> String {
         format!("{}…", name.chars().take(max - 1).collect::<String>())
     } else {
         name
+    }
+}
+
+// ---------- 交换空间 / 内存压力 / 热压力 / 每核利用率 ----------
+
+// 每核上一轮 tick 基线（user / system / idle / nice），差分出每核忙碌占比
+thread_local! {
+    static CORE_TICKS_PREV: RefCell<Option<Vec<[u32; 4]>>> = const { RefCell::new(None) };
+}
+
+/// 读取 sysctl 整数值（kern.* 等），失败返回 None
+fn sysctl_i32(name: &CStr) -> Option<i32> {
+    let mut v: i32 = 0;
+    let mut len = std::mem::size_of::<i32>();
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            &mut v as *mut i32 as *mut _,
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0).then_some(v)
+}
+
+/// 交换空间（vm.swapusage）与内核内存压力（kern.memorystatus_vm_pressure_level）
+pub(crate) fn mem_extra() -> MemExtra {
+    let mut m = MemExtra {
+        pressure: sysctl_i32(c"kern.memorystatus_vm_pressure_level")
+            .and_then(super::pressure_from_kernel_level),
+        ..Default::default()
+    };
+    let mut xsw: libc::xsw_usage = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::xsw_usage>();
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"vm.swapusage".as_ptr(),
+            &mut xsw as *mut libc::xsw_usage as *mut _,
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 {
+        m.swap_total = Some(xsw.xsu_total);
+        m.swap_used = Some(xsw.xsu_used);
+    }
+    m
+}
+
+/// 热压力等级（NSProcessInfo.thermalState，免权限，一次调用）
+pub(crate) fn thermal_state() -> Option<super::ThermalState> {
+    use super::ThermalState;
+    use objc2_foundation::NSProcessInfo;
+    // NSProcessInfoThermalState: 0 Nominal / 1 Fair / 2 Serious / 3 Critical
+    Some(match NSProcessInfo::processInfo().thermalState().0 {
+        0 => ThermalState::Nominal,
+        1 => ThermalState::Fair,
+        2 => ThermalState::Serious,
+        3 => ThermalState::Critical,
+        _ => return None,
+    })
+}
+
+/// 每核忙碌占比（%）：host_processor_info(PROCESSOR_CPU_LOAD_INFO) 的累计 tick 差分。
+/// 与总使用率同为内核 tick 计数器，口径一致。首轮无基线返回空。
+///
+/// SAFETY: 返回的数组由内核分配，读完即 vm_deallocate 归还
+#[allow(deprecated)]
+pub(crate) fn per_core_split() -> Vec<f32> {
+    unsafe {
+        let mut cpu_count: u32 = 0;
+        let mut info: *mut i32 = std::ptr::null_mut();
+        let mut info_cnt: u32 = 0;
+        if libc::host_processor_info(
+            libc::mach_host_self(),
+            libc::PROCESSOR_CPU_LOAD_INFO,
+            &mut cpu_count,
+            &mut info as *mut *mut i32 as *mut _,
+            &mut info_cnt,
+        ) != libc::KERN_SUCCESS
+        {
+            return Vec::new();
+        }
+        let raw = std::slice::from_raw_parts(info, info_cnt as usize);
+        let ticks: Vec<[u32; 4]> = raw
+            .chunks_exact(4)
+            .map(|c| [c[0] as u32, c[1] as u32, c[2] as u32, c[3] as u32])
+            .collect();
+        libc::vm_deallocate(
+            libc::mach_task_self(),
+            info as libc::vm_address_t,
+            info_cnt as usize * std::mem::size_of::<i32>(),
+        );
+
+        let prev = CORE_TICKS_PREV.with(|c| c.borrow_mut().replace(ticks.clone()));
+        let Some(prev) = prev.filter(|p| p.len() == ticks.len()) else {
+            return Vec::new();
+        };
+        ticks
+            .iter()
+            .zip(prev.iter())
+            .map(|(t, p)| {
+                // CPU_STATE_USER=0 / SYSTEM=1 / IDLE=2 / NICE=3；计数器为 u32 可回绕，用 wrapping 差分
+                let d = |i: usize| t[i].wrapping_sub(p[i]) as u64;
+                let busy = d(0) + d(1) + d(3);
+                super::busy_pct(busy, busy + d(2))
+            })
+            .collect()
     }
 }
