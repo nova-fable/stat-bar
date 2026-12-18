@@ -29,6 +29,11 @@ const LIVE_SECS: f64 = 0.4;
 /// 本平台是否支持测速（UI 据此决定是否显示入口）
 pub const SUPPORTED: bool = true;
 
+/// 本平台是否支持整机总带宽测试（networkQuality）：UI 据此显示 / 隐藏总网速卡。
+/// macOS 支持；Windows 只有 curl 站点测速，总带宽不可用。UI 下一波接入前先允许未使用。
+#[allow(dead_code)]
+pub const BANDWIDTH_SUPPORTED: bool = true;
+
 /// 测速目标：中英文显示名 / 下载地址。
 /// 地址均为注册表或仓库中不可变的固定版本资源（发布 tag / 固定版本号，版本发布后不会变更；
 /// 不用可变分支如 master/main），单文件 0.3–4 MB：既能测出吞吐，又受 `--max-time`
