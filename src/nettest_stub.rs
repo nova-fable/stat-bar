@@ -109,17 +109,15 @@ pub struct State {
     pub started: Option<Instant>,
 }
 
-static STATE: std::sync::Mutex<State> = std::sync::Mutex::new(State {
-    running: None,
-    band: None,
-    band_fail: None,
-    rows: Vec::new(),
-    started: None,
-});
-
-/// 当前状态快照
+/// 当前状态快照（本平台从未启动任何测试，总是初始空状态）
 pub fn state() -> State {
-    STATE.lock().unwrap().clone()
+    State {
+        running: None,
+        band: None,
+        band_fail: None,
+        rows: Vec::new(),
+        started: None,
+    }
 }
 
 /// 是否有测试在跑（本平台恒为 false）

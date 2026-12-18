@@ -125,6 +125,10 @@ pub fn observe_tick(tick: u64, r: &Readings) -> Vec<AlertEvent> {
         let mut guard = ENGINE.lock().unwrap();
         evaluate(guard.get_or_insert_with(Engine::default), tick, r)
     };
+    // 无越线事件时直接返回，不碰 prefs 锁（高频路径上的微优化）
+    if events.is_empty() {
+        return events;
+    }
     // 关闭通知时仍然判定（去重 / 静默期状态照常推进），只是不派发
     if crate::prefs::alerts_on() {
         events.iter().for_each(deliver);

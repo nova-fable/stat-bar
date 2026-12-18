@@ -10,15 +10,16 @@
 //!   `NAND *` 为内置 SSD 的 NAND 温度；`tcal` 是校准参考值（恒定）、`tdev*` 非芯片温度，
 //!   均不参与计算
 
+use std::collections::VecDeque;
 use std::ffi::{c_char, c_void, CStr};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 /// 后台采样间隔（秒）：温度变化慢，3 秒足够，且把 60ms 的枚举成本摊薄
 const SAMPLE_SECS: u64 = 3;
-/// 睡眠切片（毫秒）：分片睡眠，关闭后最多等一片即退出
-const SLEEP_SLICE_MS: u64 = 500;
+/// 温度历史环形缓冲容量：3 秒一个点，120 点约覆盖最近 6 分钟
+const HISTORY_CAP: usize = 120;
 /// 合理的摄氏温度范围：超出视为无效读数
 const PLAUSIBLE_C: std::ops::RangeInclusive<f64> = 0.0..=150.0;
 
@@ -72,34 +73,90 @@ pub fn temps() -> Temps {
     *TEMPS.lock().unwrap()
 }
 
+/// CPU 温度历史序列（摄氏度）：按时间顺序从旧到新，最多 `HISTORY_CAP`（120）个点，
+/// 每 3 秒一个点；**只记录读到的有效读数**，读不到的轮次不补点（绝不编造数值）。
+/// 关闭采样或重新开启时清空。
+#[allow(dead_code)] // 跨 worker 接口，UI 下一波接入
+pub fn temps_history() -> Vec<f32> {
+    TEMP_HISTORY.lock().unwrap().iter().copied().collect()
+}
+
+/// CPU 温度环形缓冲（只在 cpu 读数有效时写入）
+static TEMP_HISTORY: Mutex<VecDeque<f32>> = Mutex::new(VecDeque::new());
+
+/// 采样线程是否在跑（幂等开关的状态）
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
 /// 采样线程的生成号：每次启停递增，旧线程据此退出
 static GEN: AtomicU64 = AtomicU64::new(0);
 
-/// 启停温度采样线程（由视图生命周期调用：仅在 CPU / 磁盘详情页打开时运行）
+/// 等待条件变量：采样线程用它按周期休眠，关闭时 notify 立即唤醒（不再分片 sleep）
+static WAIT_LOCK: Mutex<()> = Mutex::new(());
+static WAKE: Condvar = Condvar::new();
+
+/// 启停温度采样线程（由视图生命周期调用：仅在 CPU / 磁盘详情页打开时运行）。
+/// 幂等：已开启时再次 `true` 直接返回（不清读数、不重启线程）；已关闭时再次 `false` 直接返回。
 pub fn set_enabled(on: bool) {
-    let gen = GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    if !on {
-        // 关闭后清掉旧读数，避免下次打开时闪一帧过期温度
+    if on {
+        if ENABLED.swap(true, Ordering::SeqCst) {
+            return; // 已在采样
+        }
+        // 新会话从干净状态开始
         *TEMPS.lock().unwrap() = Temps::default();
-        return;
+        TEMP_HISTORY.lock().unwrap().clear();
+        let gen = GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        std::thread::spawn(move || monitor(gen));
+    } else {
+        if !ENABLED.swap(false, Ordering::SeqCst) {
+            return; // 本来就关着
+        }
+        // 持等待锁递增生成号再唤醒，避免与采样线程进入 wait 的瞬间丢唤醒
+        {
+            let _guard = WAIT_LOCK.lock().unwrap();
+            GEN.fetch_add(1, Ordering::SeqCst);
+            WAKE.notify_all();
+        }
+        // 关闭后清掉旧读数与历史，避免下次打开时闪一帧过期温度
+        *TEMPS.lock().unwrap() = Temps::default();
+        TEMP_HISTORY.lock().unwrap().clear();
     }
-    *TEMPS.lock().unwrap() = Temps::default();
-    std::thread::spawn(move || monitor(gen));
 }
 
 fn monitor(gen: u64) {
-    while GEN.load(Ordering::SeqCst) == gen {
-        let t = read();
+    loop {
         if GEN.load(Ordering::SeqCst) != gen {
             return;
         }
-        *TEMPS.lock().unwrap() = t;
-        // 分片睡眠：关闭后最多一个切片即退出
-        for _ in 0..(SAMPLE_SECS * 1000 / SLEEP_SLICE_MS) {
+        let t = read();
+        // 发布前在锁内复核生成号：与 set_enabled(false) 的清空操作串行，
+        // 旧线程绝不会在关闭后写回过期读数 / 历史
+        let mut slot = TEMPS.lock().unwrap();
+        if GEN.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        *slot = t;
+        drop(slot);
+        // 历史只记录有效的 CPU 温度点；读不到的轮次不补点
+        if let Some(cpu) = t.cpu.filter(|v| v.is_finite()) {
+            let mut hist = TEMP_HISTORY.lock().unwrap();
             if GEN.load(Ordering::SeqCst) != gen {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(SLEEP_SLICE_MS));
+            if hist.len() >= HISTORY_CAP {
+                hist.pop_front();
+            }
+            hist.push_back(cpu as f32);
+        }
+        // 等待下一个采样周期；关闭时生成号变化 + notify 立即返回
+        let guard = WAIT_LOCK.lock().unwrap();
+        let (guard, _) = WAKE
+            .wait_timeout_while(guard, Duration::from_secs(SAMPLE_SECS), |_| {
+                GEN.load(Ordering::SeqCst) == gen
+            })
+            .unwrap();
+        drop(guard);
+        if GEN.load(Ordering::SeqCst) != gen {
+            return;
         }
     }
 }
@@ -191,7 +248,9 @@ mod tests {
 
     /// 传感器读取路径可跑通：不崩溃，读到的值落在合理范围内。
     /// （不同机型暴露的传感器不同，因此不断言"一定有值"）
+    /// 依赖本机 HID 温度传感器（虚拟机 / CI 上可能不存在），CI 默认跳过
     #[test]
+    #[ignore = "依赖本机 HID 温度传感器"]
     fn reads_plausible_temperatures() {
         let t = read();
         for v in [t.cpu, t.disk].into_iter().flatten() {
@@ -204,8 +263,10 @@ mod tests {
         assert!(t.cpu.is_some(), "未读到 CPU 温度，检查 HID 传感器分类");
     }
 
-    /// 采样线程的生命周期：开启后发布读数，关闭后立即清空（不留过期值）
+    /// 采样线程的生命周期：开启后发布读数，关闭后立即清空（不留过期值）。
+    /// 需要本机 HID 温度传感器（虚拟机 / CI 上可能读不到），CI 默认跳过
     #[test]
+    #[ignore = "依赖本机 HID 温度传感器"]
     fn sampling_thread_publishes_then_stops() {
         set_enabled(true);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -215,5 +276,17 @@ mod tests {
         assert!(temps().cpu.is_some(), "采样线程未在 5 秒内发布读数");
         set_enabled(false);
         assert_eq!(temps(), Temps::default(), "关闭后应清空读数");
+        assert!(temps_history().is_empty(), "关闭后应清空历史");
+    }
+
+    /// 关闭操作幂等且不依赖硬件
+    #[test]
+    fn disable_is_idempotent_and_clears_state() {
+        set_enabled(false);
+        assert_eq!(temps(), Temps::default());
+        assert!(temps_history().is_empty());
+        // 再次关闭直接返回，不 panic、不改变状态
+        set_enabled(false);
+        assert_eq!(temps(), Temps::default());
     }
 }

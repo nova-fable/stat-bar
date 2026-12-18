@@ -17,5 +17,11 @@ pub fn temps() -> Temps {
     Temps::default()
 }
 
+/// CPU 温度历史序列（本平台无传感器，恒为空）
+#[allow(dead_code)] // 跨 worker 接口，UI 下一波接入
+pub fn temps_history() -> Vec<f32> {
+    Vec::new()
+}
+
 /// 启停温度采样：本平台无传感器，空实现
 pub fn set_enabled(_on: bool) {}

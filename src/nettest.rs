@@ -29,9 +29,10 @@ const LIVE_SECS: f64 = 0.4;
 /// 本平台是否支持测速（UI 据此决定是否显示入口）
 pub const SUPPORTED: bool = true;
 
-/// 测速目标：域名 / 中英文显示名 / 下载地址。
-/// 地址均为注册表或仓库中不可变的固定版本资源（版本发布后不会变更），
-/// 单文件 0.3–4 MB：既能测出吞吐，又受 `--max-time` 约束不会久等。
+/// 测速目标：中英文显示名 / 下载地址。
+/// 地址均为注册表或仓库中不可变的固定版本资源（发布 tag / 固定版本号，版本发布后不会变更；
+/// 不用可变分支如 master/main），单文件 0.3–4 MB：既能测出吞吐，又受 `--max-time`
+/// 约束不会久等。
 pub struct Target {
     pub zh: &'static str,
     pub en: &'static str,
@@ -47,7 +48,7 @@ pub const TARGETS: [Target; 5] = [
     Target {
         zh: "GitHub Raw",
         en: "GitHub Raw",
-        url: "https://raw.githubusercontent.com/torvalds/linux/master/MAINTAINERS",
+        url: "https://raw.githubusercontent.com/torvalds/linux/v6.12/MAINTAINERS",
     },
     Target {
         zh: "npm 官方源",

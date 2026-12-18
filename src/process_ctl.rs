@@ -59,6 +59,8 @@ pub fn check(pid: u32, self_pid: u32, name: &str, owned_by_me: bool) -> Result<(
 }
 
 /// 优雅结束（SIGTERM / WM_CLOSE）。调用方应在约 3 秒后用 `is_alive` 检查，未退出再询问是否强制。
+/// Windows 下若目标进程没有任何顶层窗口（如纯控制台/后台进程），返回 `Err(Failure::Other)`
+/// （不再静默 Ok），由调用方提示并引导用户改用强制结束。
 pub fn request_exit(pid: u32) -> Result<(), Failure> {
     imp::request_exit(pid)
 }
@@ -68,7 +70,9 @@ pub fn force_exit(pid: u32) -> Result<(), Failure> {
     imp::force_exit(pid)
 }
 
-/// 进程是否仍然存在
+/// 进程是否仍然存在。
+/// Windows 下若 OpenProcess 因权限被拒（ACCESS_DENIED，如系统/其他用户进程），
+/// 无法确认是否存活，保守返回 `true`（不误报为已退出）。
 pub fn is_alive(pid: u32) -> bool {
     imp::is_alive(pid)
 }
@@ -126,20 +130,40 @@ mod imp {
         }
     }
 
-    /// 向目标进程的每个顶层窗口投递 WM_CLOSE（让应用自行保存并退出）
+    /// 向目标进程的每个顶层窗口投递 WM_CLOSE（让应用自行保存并退出）。
+    /// 无匹配窗口时返回 `Err(Failure::Other)`（显式失败，不再静默 Ok）。
     pub fn request_exit(pid: u32) -> Result<(), Failure> {
+        struct CloseCtx {
+            pid: u32,
+            matched: u32,
+        }
         unsafe extern "system" fn close_if_owned(
             hwnd: windows::Win32::Foundation::HWND,
             lparam: LPARAM,
         ) -> windows::core::BOOL {
+            // SAFETY: lparam 指向 EnumWindows 调用栈上的 CloseCtx，回调在本次调用内同步执行
+            let ctx = unsafe { &mut *(lparam.0 as *mut CloseCtx) };
             let mut owner = 0u32;
             unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
-            if owner == lparam.0 as u32 {
+            if owner == ctx.pid {
+                ctx.matched += 1;
                 let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
             }
             true.into()
         }
-        unsafe { EnumWindows(Some(close_if_owned), LPARAM(pid as isize)) }.map_err(map_err)
+        let mut ctx = CloseCtx { pid, matched: 0 };
+        unsafe {
+            EnumWindows(
+                Some(close_if_owned),
+                LPARAM(&mut ctx as *mut CloseCtx as isize),
+            )
+        }
+        .map_err(map_err)?;
+        if ctx.matched == 0 {
+            // 无顶层窗口可投递 WM_CLOSE：显式报错（界面提示结束失败，可由用户选用强制结束）
+            return Err(Failure::Other);
+        }
+        Ok(())
     }
 
     pub fn force_exit(pid: u32) -> Result<(), Failure> {
@@ -150,8 +174,12 @@ mod imp {
     }
 
     pub fn is_alive(pid: u32) -> bool {
-        let Ok(h) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else {
-            return false;
+        let h = match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+            Ok(h) => h,
+            // 权限不足（系统进程 / 其他用户进程）：无法确认是否存活，保守认为仍在运行，
+            // 不误报为已退出（调用方只拿到 bool，没有「未知」态）
+            Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => return true,
+            Err(_) => return false, // 进程不存在（ERROR_INVALID_PARAMETER）等
         };
         let alive = unsafe { WaitForSingleObject(h, 0) } == WAIT_TIMEOUT;
         let _ = unsafe { CloseHandle(h) };

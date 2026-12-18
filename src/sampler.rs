@@ -20,12 +20,12 @@ use win_metrics as metrics;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
-#[cfg(target_os = "macos")]
-use sysinfo::Pid;
-use sysinfo::{Networks, ProcessesToUpdate, System};
+use sysinfo::{Networks, Pid, ProcessesToUpdate, System};
 
 use crate::fmt::fmt_speed;
 use crate::i18n::tr;
@@ -36,6 +36,8 @@ pub const TICK_SECS: f64 = 2.0;
 pub(crate) struct Samples {
     sys: System,
     nets: Networks,
+    /// 上一轮 tick 的时刻：速率换算用实测 dt（主线程卡顿后不低估平均速率）
+    last_tick: Option<Instant>,
 }
 
 /// 平台内存分类四段（字节），字段语义随平台（见 mem_segments 的文案口径）
@@ -78,6 +80,8 @@ pub struct Snapshot {
     pub mem_pressure: Option<MemPressure>,
     /// 热压力等级（仅 macOS 有 NSProcessInfo.thermalState；其他平台为 None）
     pub thermal: Option<ThermalState>,
+    /// 是否已完成过至少一轮完整采样（首个 tick 完成前为 false，初始快照为 false）
+    pub sampled: bool,
 }
 
 /// 内存压力等级（macOS 取内核 kern.memorystatus_vm_pressure_level；Windows 由提交余量判定）
@@ -117,6 +121,7 @@ static SNAPSHOT: Mutex<Snapshot> = Mutex::new(Snapshot {
     swap_total_gb: None,
     mem_pressure: None,
     thermal: None,
+    sampled: false,
 });
 
 /// 每核使用率（%），与总使用率同源（平台 tick 差分）；首轮无基线时为空，界面显示 —
@@ -287,6 +292,12 @@ pub fn hist() -> Hist {
     HIST.lock().unwrap().clone()
 }
 
+/// 只克隆历史 CPU 总使用率序列（菜单栏迷你趋势图等只需单条序列的调用方用）
+#[allow(dead_code)] // 跨 worker 接口，UI 下一波接入
+pub fn hist_cpu() -> Vec<f32> {
+    HIST.lock().unwrap().cpu.iter().copied().collect()
+}
+
 /// 把一轮快照追加进历史，超出窗口则丢弃最旧点（纯函数，便于单测）
 pub(crate) fn record_hist(h: &mut Hist, snap: &Snapshot, max: usize) {
     h.cpu.push_back(snap.cpu);
@@ -345,7 +356,7 @@ pub fn dump_json(snap: &Snapshot, h: &Hist, cores: &[f32], volumes: &[Volume]) -
         })
     }
     let snapshot = format!(
-        "{{\"cpu\":{},\"cpu_user\":{},\"cpu_sys\":{},\"mem_pct\":{},\"mem_used_gb\":{},\"mem_total_gb\":{},\"wired_gb\":{},\"active_gb\":{},\"compressed_gb\":{},\"avail_gb\":{},\"rx\":{},\"tx\":{},\"disk_read\":{},\"disk_write\":{},\"swap_used_gb\":{},\"swap_total_gb\":{},\"mem_pressure\":{},\"thermal\":{}}}",
+        "{{\"cpu\":{},\"cpu_user\":{},\"cpu_sys\":{},\"mem_pct\":{},\"mem_used_gb\":{},\"mem_total_gb\":{},\"wired_gb\":{},\"active_gb\":{},\"compressed_gb\":{},\"avail_gb\":{},\"rx\":{},\"tx\":{},\"disk_read\":{},\"disk_write\":{},\"swap_used_gb\":{},\"swap_total_gb\":{},\"mem_pressure\":{},\"thermal\":{},\"sampled\":{}}}",
         num(snap.cpu as f64),
         num(snap.cpu_user as f64),
         num(snap.cpu_sys as f64),
@@ -364,6 +375,7 @@ pub fn dump_json(snap: &Snapshot, h: &Hist, cores: &[f32], volumes: &[Volume]) -
         opt(snap.swap_total_gb),
         text(snap.mem_pressure),
         text(snap.thermal),
+        snap.sampled,
     );
     let history = format!(
         "{{\"window_points\":{},\"cpu\":[{}],\"cpu_user\":[{}],\"cpu_sys\":[{}],\"mem\":[{}],\"disk_read\":[{}],\"disk_write\":[{}],\"cpu_peak\":{}}}",
@@ -476,10 +488,18 @@ pub struct DetailRow {
     pub uptime: Option<u64>,
 }
 
-static DETAIL_ROWS: Mutex<Vec<DetailRow>> = Mutex::new(Vec::new());
+/// 明细行缓存：以 `Arc<[DetailRow]>` 发布，`detail_rows_arc()` 零拷贝取用
+static DETAIL_ROWS: Mutex<Option<Arc<[DetailRow]>>> = Mutex::new(None);
+
+/// 明细加载状态位：bit0=CPU(0) / bit1=内存(1) / bit2=网络(2) / bit3=磁盘(3)
+/// （与 `set_active` / `Resource::kind()` 同一编码）
+static DETAIL_LOADED: AtomicU8 = AtomicU8::new(0);
 
 /// 进程明细上限（列表是虚拟滚动，只渲染可见行，上限只限制内存与排序开销）
 const PROC_LIST_MAX: usize = 500;
+
+/// 进程明细第一遍收集的轻量元组（不提前构造字符串 / 路径）
+type ProcLite<'a> = (u32, f32, u64, Option<&'a Path>, bool, Option<u64>);
 
 /// 磁盘卷容量缓存：磁盘详情页与告警共用，按 `DISK_CHECK_TICKS` 节拍刷新
 static VOLUMES: Mutex<Vec<Volume>> = Mutex::new(Vec::new());
@@ -501,15 +521,42 @@ pub(crate) struct NetStat {
 #[cfg(target_os = "macos")]
 static NET_STATS: Mutex<Vec<NetStat>> = Mutex::new(Vec::new());
 
-/// 网络监视线程的运行开关（仅 macOS nettop 使用）
-#[cfg(target_os = "macos")]
-static NET_MON_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// 磁盘明细上一轮基线（pid → 累计读写字节），差分出每进程速率
 static DISK_PROC_PREV: Mutex<Option<HashMap<u32, (u64, u64)>>> = Mutex::new(None);
 
 pub fn detail_rows() -> Vec<DetailRow> {
-    DETAIL_ROWS.lock().unwrap().clone()
+    DETAIL_ROWS
+        .lock()
+        .unwrap()
+        .as_deref()
+        .map_or_else(Vec::new, |rows| rows.to_vec())
+}
+
+/// 当前明细行（共享只读切片，避免调用方每帧整表克隆）
+#[allow(dead_code)] // 跨 worker 接口，UI 下一波接入
+pub fn detail_rows_arc() -> Arc<[DetailRow]> {
+    DETAIL_ROWS
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(|| Arc::from(Vec::new()))
+}
+
+/// 对应明细视图是否已发布过至少一轮明细。
+/// `kind` 与 `set_active` / `Resource::kind()` 同一编码：
+/// 0 = CPU 进程、1 = 内存进程、2 = 网络、3 = 磁盘。
+/// 对应视图首次发布明细后为 true；`set_active` 离开该视图（或 ACTIVE 变化 / 复位为 None）时
+/// 全部重置为 false；初始为 false。
+#[allow(dead_code)] // 跨 worker 接口，UI 下一波接入
+pub fn detail_loaded(kind: u8) -> bool {
+    kind < 4 && (DETAIL_LOADED.load(Ordering::Relaxed) & (1 << kind)) != 0
+}
+
+/// 标记对应视图已发布过明细
+fn mark_detail_loaded(kind: u8) {
+    if kind < 4 {
+        DETAIL_LOADED.fetch_or(1 << kind, Ordering::Relaxed);
+    }
 }
 
 /// 当前详情资源：Some(0)=CPU、Some(1)=内存、Some(2)=网络；None=不在详情页（不枚举明细）
@@ -523,15 +570,19 @@ thread_local! {
     static SAMPLES: RefCell<Samples> = RefCell::new(Samples {
         sys: System::new(),
         nets: Networks::new_with_refreshed_list(),
+        last_tick: None,
     });
 }
 
-/// 长名称截断（超出宽度限制时省略号收尾）
-fn truncate(name: String, max: usize) -> String {
+/// 长名称截断（超出宽度限制时省略号收尾）；按借用输入生成新串，调用方可继续保留原名
+pub(crate) fn truncate(name: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
     if name.chars().count() > max {
         format!("{}…", name.chars().take(max - 1).collect::<String>())
     } else {
-        name
+        name.to_string()
     }
 }
 
@@ -566,9 +617,12 @@ fn proc_uptime(p: &sysinfo::Process, now: u64) -> Option<u64> {
 
 /// 每核平均与总使用率的同源校核容差（百分点）：二者取自同一批 tick 计数器，
 /// 采样时刻相差仅微秒级，偏差超过此值说明口径有误
+/// 每核平均值与总使用率的偏差（百分点）；无每核数据时 None
+/// （仅单测校核用：tick 内不做断言，避免虚拟化 / 第三方工具干扰下误伤）
+#[cfg(test)]
 pub(crate) const CORE_MEAN_TOLERANCE: f32 = 5.0;
 
-/// 每核平均值与总使用率的偏差（百分点）；无每核数据时 None
+#[cfg(test)]
 pub(crate) fn core_mean_gap(cores: &[f32], total: f32) -> Option<f32> {
     if cores.is_empty() {
         return None;
@@ -579,17 +633,26 @@ pub(crate) fn core_mean_gap(cores: &[f32], total: f32) -> Option<f32> {
 
 /// 切换详情资源：清空上一视图的缓存行 + 重置热身计数 + 管理网络监视线程
 pub fn set_active(kind: Option<u8>) {
-    {
+    let prev = {
         let mut active = ACTIVE.lock().unwrap();
         if *active == kind {
             return;
         }
-        *active = kind;
+        std::mem::replace(&mut *active, kind)
+    };
+    // 离开网络视图：停掉 nettop 监视线程并清空旧行，避免重进时短暂显示过期数据
+    #[cfg(target_os = "macos")]
+    if prev == Some(2) && kind != Some(2) {
+        metrics::stop_net_monitor();
+        NET_STATS.lock().unwrap().clear();
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = prev;
     // 切换后旧列表属于上一个视图，立即清空避免「缓存」误导
-    *DETAIL_ROWS.lock().unwrap() = Vec::new();
+    *DETAIL_ROWS.lock().unwrap() = None;
     *ACTIVE_TICKS.lock().unwrap() = 0;
     *DISK_PROC_PREV.lock().unwrap() = None;
+    DETAIL_LOADED.store(0, Ordering::Relaxed);
     if kind == Some(2) {
         metrics::ensure_net_monitor();
     }
@@ -605,6 +668,13 @@ pub fn tick() {
     let snap = SAMPLES.with(|cell| {
         let st = &mut *cell.borrow_mut();
 
+        // 速率换算用实测 dt：主线程偶发卡顿（如一次耗时的 UI 操作）后不低估该轮平均速率
+        let now_i = Instant::now();
+        let dt = st.last_tick.map_or(TICK_SECS, |t| {
+            now_i.duration_since(t).as_secs_f64().max(0.001)
+        });
+        st.last_tick = Some(now_i);
+
         st.sys.refresh_memory();
         st.nets.refresh(true);
 
@@ -612,12 +682,19 @@ pub fn tick() {
         // 总量 = 两者之和，菜单栏图标与面板折线同源）
         let (cpu_user, cpu_sys) = metrics::cpu_usage_split();
         let cpu = cpu_user + cpu_sys;
-        let mem_pct = st.sys.used_memory() as f64 / st.sys.total_memory() as f64 * 100.0;
+        let total_mem = st.sys.total_memory();
+        let used_mem = st.sys.used_memory();
+        // 总内存读不到（0）时占比记 0，避免 0/0 得到 NaN 污染历史与图表
+        let mem_pct = if total_mem == 0 {
+            0.0
+        } else {
+            used_mem as f64 / total_mem as f64 * 100.0
+        };
 
-        // 平台内存分类统计（macOS：联动/活跃/已压缩；Windows：内核池/提交）
-        let vm = metrics::vm_memory(st.sys.total_memory());
+        // 平台内存分类统计 + 交换空间 / 内存压力（Windows 合并为一次 GetPerformanceInfo）
+        let (vm, extra) = metrics::vm_and_extra(total_mem);
 
-        // received()/transmitted() 是自上次刷新以来的差分字节，除以间隔即速率
+        // received()/transmitted() 是自上次刷新以来的差分字节，除以实测间隔即速率
         let (mut rx, mut tx) = (0u64, 0u64);
         for (name, data) in st.nets.iter() {
             if name.starts_with("lo") {
@@ -627,19 +704,15 @@ pub fn tick() {
             tx += data.transmitted();
         }
 
-        // 磁盘读写速率：平台累计字节差分（macOS IOKit 注册表 / Windows PDH 计数器）
+        // 磁盘读写速率：平台累计字节差分（macOS IOKit 注册表 / Windows 进程 IO 汇总）
         let (disk_read, disk_write) = metrics::disk_rates();
 
-        // 交换空间 / 内存压力 / 热压力 / 每核利用率：均为一次系统调用级别的读取，不枚举进程
-        let extra = metrics::mem_extra();
+        // 每核利用率：一次系统调用级别的读取，不枚举进程
         let cores = metrics::per_core_split();
-        debug_assert!(
-            core_mean_gap(&cores, cpu).is_none_or(|g| g <= CORE_MEAN_TOLERANCE),
-            "每核平均与总 CPU 使用率偏差过大：cores={cores:?} total={cpu}"
-        );
         *CORES.lock().unwrap() = cores;
         let gb = |b: u64| b as f64 / 1024.0 / 1024.0 / 1024.0;
         let now = now_secs();
+        let self_pid = std::process::id();
 
         // 明细列表：仅在对应详情视图打开时枚举（进程枚举开销远大于基础采样）
         // 先取值再 match：scrutinee 的 guard 会活到整个 match 结束，分支内再锁 = 自死锁
@@ -652,32 +725,36 @@ pub fn tick() {
                 let warmed = *ticks >= 1;
                 *ticks += 1;
                 drop(ticks);
-                let mut rows: Vec<(String, u32, Option<PathBuf>, f32, u64, bool, Option<u64>)> = st
+                // 第一遍只收集轻量元组（不分配字符串 / 路径，exe 仅借用），
+                // 排序截断到上限后再构造 DetailRow 与字符串
+                let mut rows: Vec<ProcLite> = st
                     .sys
                     .processes()
                     .values()
-                    .filter(|p| p.name().to_string_lossy() != "statbar")
+                    .filter(|p| p.pid().as_u32() != self_pid)
                     .map(|p| {
                         (
-                            p.name().to_string_lossy().into_owned(),
                             p.pid().as_u32(),
-                            p.exe().map(|e| e.to_path_buf()),
                             p.cpu_usage(),
                             p.memory(),
+                            p.exe(),
                             owned_by_me(p),
                             proc_uptime(p, now),
                         )
                     })
                     .collect();
                 if kind == 0 {
-                    rows.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
+                    rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
                 } else {
-                    rows.sort_by(|a, b| b.4.cmp(&a.4));
+                    rows.sort_by_key(|a| std::cmp::Reverse(a.2));
                 }
+                rows.truncate(PROC_LIST_MAX);
                 let list: Vec<DetailRow> = rows
                     .into_iter()
-                    .take(PROC_LIST_MAX)
-                    .map(|(name, pid, exe, cpu, mem, mine, uptime)| {
+                    .filter_map(|(pid, cpu, mem, exe, mine, uptime)| {
+                        let p = st.sys.process(Pid::from_u32(pid))?;
+                        // 每进程至多一次 to_string_lossy
+                        let full_name = p.name().to_string_lossy().into_owned();
                         let value = if kind == 0 {
                             if warmed {
                                 format!("{:.1}%", cpu)
@@ -687,81 +764,80 @@ pub fn tick() {
                         } else {
                             format!("{:.2} GB", mem as f64 / 1024.0 / 1024.0 / 1024.0)
                         };
-                        DetailRow {
+                        Some(DetailRow {
                             metric: if kind == 0 { cpu as f64 } else { mem as f64 },
-                            name: truncate(name.clone(), 30),
-                            full_name: name,
+                            name: truncate(&full_name, 30),
+                            full_name,
                             value,
                             pid: Some(pid),
-                            exe,
+                            exe: exe.map(Path::to_path_buf),
                             mine,
                             uptime,
-                        }
+                        })
                     })
                     .collect();
-                *DETAIL_ROWS.lock().unwrap() = list;
+                *DETAIL_ROWS.lock().unwrap() = Some(list.into());
+                mark_detail_loaded(kind);
             }
             3 => {
                 // 磁盘明细：平台每进程累计字节差分（首轮仅记基线，不发布行）
                 st.sys.refresh_processes(ProcessesToUpdate::All, true);
+                // Windows：一次 NtQuerySystemInformation 解析同时得到全盘汇总与每进程 IO
+                #[cfg(target_os = "windows")]
+                let win_io = metrics::process_io();
                 let mut guard = DISK_PROC_PREV.lock().unwrap();
                 let prev = guard.get_or_insert_with(HashMap::new);
                 let mut cur: HashMap<u32, (u64, u64)> = HashMap::new();
-                let mut rows_disk: Vec<(
-                    String,
-                    u32,
-                    Option<PathBuf>,
-                    f64,
-                    f64,
-                    bool,
-                    Option<u64>,
-                )> = Vec::new();
+                // 第一遍只收集 (pid, 读速率, 写速率)，排序截断后再构造 DetailRow
+                let mut rows_disk: Vec<(u32, f64, f64)> = Vec::new();
                 for p in st.sys.processes().values() {
-                    if p.name().to_string_lossy() == "statbar" {
+                    let pid = p.pid().as_u32();
+                    if pid == self_pid {
                         continue;
                     }
-                    let pid = p.pid().as_u32();
+                    #[cfg(target_os = "macos")]
                     // SAFETY: 主线程调用，pid 来自 sysinfo 进程表
-                    if let Some((r, w)) = unsafe { metrics::proc_disk_io(pid) } {
+                    let io = unsafe { metrics::proc_disk_io(pid) };
+                    #[cfg(target_os = "windows")]
+                    let io = win_io.as_ref().and_then(|m| m.per_pid.get(&pid).copied());
+                    if let Some((r, w)) = io {
                         if let Some((pr, pw)) = prev.get(&pid) {
-                            let dr = r.saturating_sub(*pr) as f64 / TICK_SECS;
-                            let dw = w.saturating_sub(*pw) as f64 / TICK_SECS;
+                            let dr = r.saturating_sub(*pr) as f64 / dt;
+                            let dw = w.saturating_sub(*pw) as f64 / dt;
                             if dr > 0.0 || dw > 0.0 {
-                                rows_disk.push((
-                                    p.name().to_string_lossy().into_owned(),
-                                    pid,
-                                    p.exe().map(|e| e.to_path_buf()),
-                                    dr,
-                                    dw,
-                                    owned_by_me(p),
-                                    proc_uptime(p, now),
-                                ));
+                                rows_disk.push((pid, dr, dw));
                             }
                         }
                         cur.insert(pid, (r, w));
                     }
                 }
                 *prev = cur;
+                drop(guard);
                 rows_disk.sort_by(|a, b| {
-                    (b.3 + b.4)
-                        .partial_cmp(&(a.3 + a.4))
+                    (b.1 + b.2)
+                        .partial_cmp(&(a.1 + a.2))
                         .unwrap_or(std::cmp::Ordering::Equal)
                 });
+                rows_disk.truncate(PROC_LIST_MAX);
                 let list: Vec<DetailRow> = rows_disk
                     .into_iter()
-                    .take(PROC_LIST_MAX)
-                    .map(|(name, pid, exe, dr, dw, mine, uptime)| DetailRow {
-                        metric: dr + dw,
-                        name: truncate(name.clone(), 30),
-                        full_name: name,
-                        value: format!("↓{} ↑{}", fmt_speed(dr), fmt_speed(dw)),
-                        pid: Some(pid),
-                        exe,
-                        mine,
-                        uptime,
+                    .filter_map(|(pid, dr, dw)| {
+                        let p = st.sys.process(Pid::from_u32(pid))?;
+                        let full_name = p.name().to_string_lossy().into_owned();
+                        Some(DetailRow {
+                            metric: dr + dw,
+                            name: truncate(&full_name, 30),
+                            full_name,
+                            value: format!("↓{} ↑{}", fmt_speed(dr), fmt_speed(dw)),
+                            pid: Some(pid),
+                            exe: p.exe().map(Path::to_path_buf),
+                            mine: owned_by_me(p),
+                            uptime: proc_uptime(p, now),
+                        })
                     })
                     .collect();
-                *DETAIL_ROWS.lock().unwrap() = list;
+                *DETAIL_ROWS.lock().unwrap() = Some(list.into());
+                mark_detail_loaded(3);
             }
             #[cfg(target_os = "windows")]
             2 => {
@@ -771,40 +847,45 @@ pub fn tick() {
                     .nets
                     .iter()
                     .filter(|(name, _)| !name.starts_with("lo"))
-                    .map(|(name, data)| DetailRow {
-                        name: truncate(name.clone(), 30),
-                        full_name: name.clone(),
-                        value: format!(
-                            "↓{} ↑{}",
-                            fmt_speed(data.received() as f64 / TICK_SECS),
-                            fmt_speed(data.transmitted() as f64 / TICK_SECS)
-                        ),
-                        pid: None,
-                        exe: None,
-                        metric: (data.received() + data.transmitted()) as f64,
-                        mine: false,
-                        uptime: None,
+                    .map(|(name, data)| {
+                        let full_name = name.clone();
+                        DetailRow {
+                            name: truncate(&full_name, 30),
+                            full_name,
+                            value: format!(
+                                "↓{} ↑{}",
+                                fmt_speed(data.received() as f64 / dt),
+                                fmt_speed(data.transmitted() as f64 / dt)
+                            ),
+                            pid: None,
+                            exe: None,
+                            metric: (data.received() + data.transmitted()) as f64,
+                            mine: false,
+                            uptime: None,
+                        }
                     })
                     .collect();
-                *DETAIL_ROWS.lock().unwrap() = list;
+                *DETAIL_ROWS.lock().unwrap() = Some(list.into());
+                mark_detail_loaded(2);
             }
             #[cfg(target_os = "macos")]
             2 => {
-                // 网络明细：NET_STATS（后台 nettop 发布）→ 补 exe → 提取图标
+                // 网络明细：NET_STATS（后台 nettop 发布）→ 补 exe / uptime
                 st.sys.refresh_processes(ProcessesToUpdate::All, true);
                 let stats = NET_STATS.lock().unwrap().clone();
                 let list: Vec<DetailRow> = stats
-                    .iter()
+                    .into_iter()
                     .map(|st_net| {
                         let proc = st.sys.process(Pid::from_u32(st_net.pid));
-                        let exe = proc.and_then(|p| p.exe().map(|e| e.to_path_buf()));
+                        let display = truncate(&st_net.name, 30);
+                        let exe = proc.and_then(|p| p.exe().map(Path::to_path_buf));
                         let mine = proc.is_some_and(owned_by_me);
                         let uptime = proc.and_then(|p| proc_uptime(p, now));
                         // 图标在渲染时经 icons::app_icon 惰性提取
                         DetailRow {
-                            name: truncate(st_net.name.clone(), 30),
-                            full_name: st_net.name.clone(),
-                            value: st_net.text.clone(),
+                            name: display,
+                            full_name: st_net.name,
+                            value: st_net.text,
                             pid: Some(st_net.pid),
                             exe,
                             metric: 0.0,
@@ -813,7 +894,8 @@ pub fn tick() {
                         }
                     })
                     .collect();
-                *DETAIL_ROWS.lock().unwrap() = list;
+                *DETAIL_ROWS.lock().unwrap() = Some(list.into());
+                mark_detail_loaded(2);
             }
             _ => {
                 *ACTIVE_TICKS.lock().unwrap() = 0;
@@ -824,20 +906,21 @@ pub fn tick() {
             cpu_user,
             cpu_sys,
             mem_pct,
-            mem_used_gb: st.sys.used_memory() as f64 / 1024.0 / 1024.0 / 1024.0,
-            mem_total_gb: st.sys.total_memory() as f64 / 1024.0 / 1024.0 / 1024.0,
+            mem_used_gb: used_mem as f64 / 1024.0 / 1024.0 / 1024.0,
+            mem_total_gb: total_mem as f64 / 1024.0 / 1024.0 / 1024.0,
             wired_gb: vm.wired as f64 / 1024.0 / 1024.0 / 1024.0,
             active_gb: vm.active as f64 / 1024.0 / 1024.0 / 1024.0,
             compressed_gb: vm.compressed as f64 / 1024.0 / 1024.0 / 1024.0,
             avail_gb: vm.avail as f64 / 1024.0 / 1024.0 / 1024.0,
-            rx: rx as f64 / TICK_SECS,
-            tx: tx as f64 / TICK_SECS,
+            rx: rx as f64 / dt,
+            tx: tx as f64 / dt,
             disk_read,
             disk_write,
             swap_used_gb: extra.swap_used.map(gb),
             swap_total_gb: extra.swap_total.map(gb),
             mem_pressure: extra.pressure,
             thermal: metrics::thermal_state(),
+            sampled: true,
         }
     });
 
