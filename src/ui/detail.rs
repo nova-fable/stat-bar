@@ -3,14 +3,14 @@
 
 use std::collections::VecDeque;
 
-use gpui_kit::{
-    Context, Div, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px, relative, rgb,
-};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::Icon;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::progress::Progress;
 use gpui_kit::component::theme::Theme;
+use gpui_kit::component::{Icon, Sizable};
+use gpui_kit::{
+    Context, Div, Hsla, IntoElement, ParentElement, SharedString, Styled, div, px, relative, rgb,
+};
 
 use super::procs::{self, ProcUi};
 use super::{PanelView, Resource, View};
@@ -22,20 +22,22 @@ use crate::nettest;
 use crate::sampler::{self, MemPressure, Snapshot, ThermalState};
 use crate::thermal;
 
-/// 磁盘卷容量最多展示的卷数（超出的卷不列出，避免面板过高）
+/// 磁盘卷容量最多展示的卷数（超出的卷汇总为「另有 N 个卷」一行，避免面板过高）
 const VOLUME_ROWS: usize = 4;
+
+/// 共享卡片外壳（定义在 ui/mod.rs；speedtest 视图经本模块复用）
+pub(super) use super::card_shell;
 
 pub fn render(
     cx: &mut Context<PanelView>,
     theme: &Theme,
     resource: Resource,
     s: &Snapshot,
-    ui: &ProcUi,
+    ui: &mut ProcUi,
 ) -> Div {
-    let hover_bg = theme.muted;
-    let rows = sampler::detail_rows();
-    let hist = sampler::hist();
-    let (cpu_user_data, cpu_sys_data, mem_data) = super::chart_series(&hist);
+    // 明细行以 Arc 共享只读切片取用，避免每帧整表克隆
+    let rows = sampler::detail_rows_arc();
+    let sampled = s.sampled;
 
     let mut root = div()
         .flex()
@@ -46,28 +48,21 @@ pub fn render(
             div()
                 .flex()
                 .justify_between()
+                .items_center()
                 .mb_2()
                 .child(
                     div()
                         .flex()
                         .gap_1()
                         .items_center()
-                        .child(
-                            div()
-                                .id("back-btn")
-                                .flex()
-                                .items_center()
-                                .p_1()
-                                .rounded(px(6.))
-                                .text_color(theme.muted_foreground)
-                                .hover(move |s| s.bg(hover_bg))
-                                .child(Icon::new(IconName::ChevronLeft).size(px(13.)))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.apply_view(View::Home);
-                                    app::set_panel_frame(window, app::VIEW_HOME_H);
-                                    cx.notify();
-                                })),
-                        )
+                        .child(super::back_button(
+                            tr("返回主页", "Back to home"),
+                            cx.listener(|this, _, window, cx| {
+                                this.apply_view(View::Home);
+                                app::set_panel_frame(window, app::VIEW_HOME_H);
+                                cx.notify();
+                            }),
+                        ))
                         .child(
                             div()
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
@@ -82,6 +77,8 @@ pub fn render(
                         .compact()
                         .icon(IconName::Gauge)
                         .label(tr("测速", "Speed test"))
+                        .tooltip(tr("打开网络测速", "Open speed test"))
+                        .accessibility_label(tr("打开网络测速", "Open speed test"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.apply_view(View::SpeedTest);
                             app::set_panel_frame(window, app::view_h(&View::SpeedTest));
@@ -92,69 +89,122 @@ pub fn render(
 
     match resource {
         Resource::Cpu => {
+            // 只为当前资源取历史（网络详情没有任何趋势图，不读历史）
+            let hist = sampler::hist();
             let temps = thermal::temps();
             let mut usage = card_shell(theme)
                 .child(caption_row(theme, tr("使用率", "Usage"), temps.cpu))
-                .child(super::big_value(theme, format!("{:.0}%", s.cpu)))
+                .child(super::big_value(
+                    theme,
+                    if sampled {
+                        format!("{:.0}%", s.cpu)
+                    } else {
+                        "—".into()
+                    },
+                ))
                 // 用户态 / 系统态图例（配色与折线一致，参考系统活动监视器）
                 .child(super::legend_row(
-                    &theme,
+                    theme,
                     rgb(0x0a84ff).into(),
                     tr("用户", "User"),
-                    format!("{:.1}%", s.cpu_user),
+                    if sampled {
+                        format!("{:.1}%", s.cpu_user)
+                    } else {
+                        "—".into()
+                    },
                 ))
                 .child(super::legend_row(
-                    &theme,
+                    theme,
                     rgb(0xff453a).into(),
                     tr("系统", "System"),
-                    format!("{:.1}%", s.cpu_sys),
+                    if sampled {
+                        format!("{:.1}%", s.cpu_sys)
+                    } else {
+                        "—".into()
+                    },
                 ));
             // 热压力等级：仅 macOS 有（NSProcessInfo.thermalState），读不到不显示
             if let Some(t) = s.thermal {
-                let (color, label) = thermal_style(t);
-                usage = usage.child(super::legend_row(&theme, rgb(color).into(), tr("热压力", "Thermal"), label.into()));
+                let (color, label) = thermal_style(theme, t);
+                usage = usage.child(super::legend_row(
+                    theme,
+                    color,
+                    tr("热压力", "Thermal"),
+                    label.into(),
+                ));
             }
             usage = usage
-                .child(super::cpu_trend_chart(cpu_user_data, cpu_sys_data, 160.0))
-                .child(peak_caption(theme, &hist.cpu, |v| format!("{v:.0}%"), tr("峰值", "Peak")));
+                .child(super::cpu_trend_chart(super::cpu_points(&hist), 160.0))
+                .child(peak_caption(
+                    theme,
+                    &hist.cpu,
+                    |v| format!("{v:.0}%"),
+                    tr("峰值", "Peak"),
+                ));
             root = root
                 .child(usage)
                 .child(cores_card(theme, &sampler::core_usage()))
-                .child(procs::list_card(cx, theme, tr("进程 Top · CPU 占用", "Top processes · CPU"), Resource::Cpu, rows, ui));
+                .child(procs::list_card(
+                    cx,
+                    theme,
+                    tr("进程 Top · CPU 占用", "Top processes · CPU"),
+                    Resource::Cpu,
+                    &rows,
+                    ui,
+                ));
         }
         Resource::Memory => {
+            let hist = sampler::hist();
             let total_gb = s.mem_total_gb.max(0.001);
             let mem_segs = sampler::mem_segments(s);
             let mut usage = card_shell(theme)
                 .child(caption(theme, tr("使用率", "Usage")))
-                .child(super::big_value(theme, format!("{:.0}%", s.mem_pct)));
+                .child(super::big_value(
+                    theme,
+                    if sampled {
+                        format!("{:.0}%", s.mem_pct)
+                    } else {
+                        "—".into()
+                    },
+                ));
             // 内存压力等级（macOS 内核压力、Windows 提交余量）：读不到不显示
             if let Some(p) = s.mem_pressure {
-                let (color, label) = pressure_style(p);
-                usage = usage.child(super::legend_row(&theme, rgb(color).into(), tr("内存压力", "Memory pressure"), label.into()));
+                let (color, label) = pressure_style(theme, p);
+                usage = usage.child(super::legend_row(
+                    theme,
+                    color,
+                    tr("内存压力", "Memory pressure"),
+                    label.into(),
+                ));
+            }
+            // 分段堆叠条（分段口径随平台，见 sampler::mem_segments）
+            let mut seg_bar = div()
+                .flex()
+                .w_full()
+                .h(px(10.))
+                .rounded(px(5.))
+                .overflow_hidden()
+                .bg(theme.muted);
+            if sampled {
+                seg_bar = seg_bar.children(mem_segs.iter().map(|m| {
+                    div()
+                        .h(px(10.))
+                        .w(relative(((m.gb / total_gb).clamp(0.0, 1.0)) as f32))
+                        .bg(rgb(m.color))
+                }));
             }
             usage = usage
-                // 分段堆叠条（分段口径随平台，见 sampler::mem_segments）
-                .child(
-                    div()
-                        .flex()
-                        .w_full()
-                        .h(px(10.))
-                        .rounded(px(5.))
-                        .overflow_hidden()
-                        .bg(theme.muted)
-                        .children(mem_segs.iter().map(|m| {
-                            div().h(px(10.)).w(relative(
-                                ((m.gb / total_gb).clamp(0.0, 1.0)) as f32,
-                            )).bg(rgb(m.color))
-                        })),
-                )
+                .child(seg_bar)
                 .children(mem_segs.iter().map(|m| {
                     super::legend_row(
-                        &theme,
+                        theme,
                         rgb(m.color).into(),
                         m.label,
-                        format!("{:.2} GB", m.gb),
+                        if sampled {
+                            format!("{:.2} GB", m.gb)
+                        } else {
+                            "—".into()
+                        },
                     )
                 }));
             // 交换空间：读不到不显示；总量为 0 表示未启用
@@ -164,89 +214,134 @@ pub fn render(
                     Some(used) => format!("{used:.2} / {total:.2} GB"),
                     None => "—".into(),
                 };
-                usage = usage.child(super::legend_row(&theme, theme.muted_foreground, tr("交换空间", "Swap"), value));
+                usage = usage.child(super::legend_row(
+                    theme,
+                    theme.muted_foreground,
+                    tr("交换空间", "Swap"),
+                    value,
+                ));
             }
             usage = usage
                 .child(super::trend_chart(
-                    mem_data,
+                    super::mem_points(&hist),
                     rgb(0x30d158).into(),
                     tr("内存", "Memory"),
                     120.0,
                 ))
-                .child(peak_caption(theme, &hist.mem, |v| format!("{v:.0}%"), tr("峰值", "Peak")));
-            root = root
-                .child(usage)
-                .child(procs::list_card(cx, theme, tr("进程 Top · 内存占用", "Top processes · Memory"), Resource::Memory, rows, ui));
+                .child(peak_caption(
+                    theme,
+                    &hist.mem,
+                    |v| format!("{v:.0}%"),
+                    tr("峰值", "Peak"),
+                ));
+            root = root.child(usage).child(procs::list_card(
+                cx,
+                theme,
+                tr("进程 Top · 内存占用", "Top processes · Memory"),
+                Resource::Memory,
+                &rows,
+                ui,
+            ));
         }
         Resource::Network => {
-            // macOS：每进程速率（nettop）；Windows：无轻量来源，改为网卡级速率
-            #[cfg(target_os = "macos")]
-            let net_list_title = tr("应用网络占用", "Per-app network");
-            #[cfg(target_os = "windows")]
-            let net_list_title = tr("网卡速率", "Network adapters");
+            // Windows：无每进程速率的轻量来源，明细为网卡级速率；macOS：每进程速率（nettop）
+            let is_adapter_list = procs::is_adapter_list(resource);
+            let net_list_title = if is_adapter_list {
+                tr("网卡速率", "Network adapters")
+            } else {
+                tr("应用网络占用", "Per-app network")
+            };
             root = root
                 .child(
                     card_shell(theme)
                         .child(caption(theme, tr("实时速率", "Live rate")))
                         .child(super::net_row(
-                            &theme,
+                            theme,
                             IconName::ArrowUp,
                             rgb(0xff9f0a).into(),
                             tr("发送", "Upload"),
-                            fmt_speed(s.tx),
+                            if sampled {
+                                fmt_speed(s.tx)
+                            } else {
+                                "—".into()
+                            },
                         ))
                         .child(super::net_row(
-                            &theme,
+                            theme,
                             IconName::ArrowDown,
                             rgb(0x64d2ff).into(),
                             tr("接收", "Download"),
-                            fmt_speed(s.rx),
+                            if sampled {
+                                fmt_speed(s.rx)
+                            } else {
+                                "—".into()
+                            },
                         )),
                 )
-                .child(procs::list_card(cx, theme, net_list_title, Resource::Network, rows, ui));
+                .child(procs::list_card(
+                    cx,
+                    theme,
+                    net_list_title,
+                    Resource::Network,
+                    &rows,
+                    ui,
+                ));
         }
         Resource::Disk => {
-            let (disk_r, disk_w) = super::disk_series(&hist);
+            let hist = sampler::hist();
+            let (disk_read, disk_write) = super::disk_values(&hist);
             let temps = thermal::temps();
             root = root
                 .child(
                     card_shell(theme)
                         .child(caption_row(theme, tr("IO 速率", "I/O rate"), temps.disk))
-                        .child(super::disk_io_chart(disk_r, disk_w, 140.0))
+                        .child(super::disk_io_chart(disk_read, disk_write, 140.0))
                         .child(super::legend_row(
-                            &theme,
+                            theme,
                             rgb(0xbf5af2).into(),
                             tr("读取", "Read"),
-                            fmt_speed(s.disk_read),
+                            if sampled {
+                                fmt_speed(s.disk_read)
+                            } else {
+                                "—".into()
+                            },
                         ))
                         .child(super::legend_row(
-                            &theme,
+                            theme,
                             rgb(0xff375f).into(),
                             tr("写入", "Write"),
-                            fmt_speed(s.disk_write),
+                            if sampled {
+                                fmt_speed(s.disk_write)
+                            } else {
+                                "—".into()
+                            },
                         ))
-                        .child(peak_caption(theme, &hist.disk_read, |v| fmt_speed(v as f64), tr("读取峰值", "Read peak")))
-                        .child(peak_caption(theme, &hist.disk_write, |v| fmt_speed(v as f64), tr("写入峰值", "Write peak"))),
+                        .child(peak_caption(
+                            theme,
+                            &hist.disk_read,
+                            |v| fmt_speed(v as f64),
+                            tr("读取峰值", "Read peak"),
+                        ))
+                        .child(peak_caption(
+                            theme,
+                            &hist.disk_write,
+                            |v| fmt_speed(v as f64),
+                            tr("写入峰值", "Write peak"),
+                        )),
                 )
                 .child(volumes_card(theme, &sampler::volume_list()))
-                .child(procs::list_card(cx, theme, tr("进程 Top · 磁盘 IO", "Top processes · Disk I/O"), Resource::Disk, rows, ui));
+                .child(procs::list_card(
+                    cx,
+                    theme,
+                    tr("进程 Top · 磁盘 IO", "Top processes · Disk I/O"),
+                    Resource::Disk,
+                    &rows,
+                    ui,
+                ));
         }
     }
 
     root
-}
-
-/// 卡片外壳（speedtest 视图复用）
-pub(super) fn card_shell(theme: &Theme) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .p_3()
-        .bg(super::card_bg(theme))
-        .border_1()
-        .border_color(theme.border)
-        .rounded(px(12.))
 }
 
 /// 说明行：左侧标题，右侧温度徽标。
@@ -264,22 +359,22 @@ fn caption_row(theme: &Theme, text: &'static str, temp: Option<f64>) -> Div {
                 .items_center()
                 .child(
                     Icon::new(IconName::Thermometer)
-                        .size(px(11.))
+                        .size(px(12.))
                         .text_color(theme.muted_foreground),
                 )
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(12.))
                         .text_color(theme.foreground)
                         .child(SharedString::from(format!("{c:.0}°C"))),
                 )
         }))
 }
 
-/// 说明文字（speedtest 视图复用）
+/// 说明文字（speedtest 视图复用；11–12px 层级）
 pub(super) fn caption(theme: &Theme, text: &'static str) -> impl IntoElement {
     div()
-        .text_size(px(11.))
+        .text_size(px(12.))
         .text_color(theme.muted_foreground)
         .child(text)
 }
@@ -295,37 +390,33 @@ fn peak_caption(
         .map(|(v, ix)| format!("{label} {} · {}", fmt(v), ago_text(q.len() - 1 - ix)))
         .unwrap_or_else(|| "—".into());
     div()
-        .text_size(px(11.))
+        .text_size(px(12.))
         .text_color(theme.muted_foreground)
         .child(SharedString::from(text))
 }
 
-/// 「N 秒前 / N 分钟前」（steps 为采样轮数，间隔 TICK_SECS）
+/// 「N 秒前 / N 分钟前」（steps 为采样轮数，间隔 TICK_SECS；与趋势图提示共用模板）
 fn ago_text(steps: usize) -> String {
     let secs = (steps as f64 * sampler::TICK_SECS).round() as u64;
-    if secs < 60 {
-        format!("{secs} {}", tr("秒前", "s ago"))
-    } else {
-        format!("{} {}", secs / 60, tr("分钟前", "min ago"))
-    }
+    super::ago_secs_text(secs)
 }
 
-/// 内存压力等级 → (颜色, 文案)
-fn pressure_style(p: MemPressure) -> (u32, &'static str) {
+/// 内存压力等级 → (主题状态色, 文案)
+fn pressure_style(theme: &Theme, p: MemPressure) -> (Hsla, &'static str) {
     match p {
-        MemPressure::Normal => (0x30d158, tr("正常", "Normal")),
-        MemPressure::Warn => (0xff9f0a, tr("警告", "Warning")),
-        MemPressure::Critical => (0xff453a, tr("严重", "Critical")),
+        MemPressure::Normal => (theme.success, tr("正常", "Normal")),
+        MemPressure::Warn => (theme.warning, tr("警告", "Warning")),
+        MemPressure::Critical => (theme.danger, tr("严重", "Critical")),
     }
 }
 
-/// 热压力等级 → (颜色, 文案)：与系统降频口径一致，严重以上代表已被限速
-fn thermal_style(t: ThermalState) -> (u32, &'static str) {
+/// 热压力等级 → (主题状态色, 文案)：与系统降频口径一致，严重以上代表已被限速
+fn thermal_style(theme: &Theme, t: ThermalState) -> (Hsla, &'static str) {
     match t {
-        ThermalState::Nominal => (0x30d158, tr("正常", "Nominal")),
-        ThermalState::Fair => (0xffd60a, tr("轻度", "Fair")),
-        ThermalState::Serious => (0xff9f0a, tr("严重", "Serious")),
-        ThermalState::Critical => (0xff453a, tr("危急", "Critical")),
+        ThermalState::Nominal => (theme.success, tr("正常", "Nominal")),
+        ThermalState::Fair => (theme.info, tr("轻度", "Fair")),
+        ThermalState::Serious => (theme.warning, tr("严重", "Serious")),
+        ThermalState::Critical => (theme.danger, tr("危急", "Critical")),
     }
 }
 
@@ -340,7 +431,7 @@ fn cores_card(theme: &Theme, cores: &[f32]) -> Div {
             .child(caption(theme, tr("每核利用率", "Per-core usage")))
             .child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(12.))
                     .text_color(theme.muted_foreground)
                     .child(SharedString::from(if cores.is_empty() {
                         String::new()
@@ -352,12 +443,13 @@ fn cores_card(theme: &Theme, cores: &[f32]) -> Div {
     if cores.is_empty() {
         return card.child(
             div()
-                .text_size(px(11.))
+                .text_size(px(12.))
                 .text_color(theme.muted_foreground)
                 .child(tr("采样中…", "Sampling…")),
         );
     }
     let frac = |v: f32| (v / 100.0).clamp(0.0, 1.0);
+    // 品牌数据色：CPU 蓝（按负载调透明度）
     let blue: Hsla = rgb(0x0a84ff).into();
     if cores.len() <= 16 {
         card.child(
@@ -392,25 +484,27 @@ fn cores_card(theme: &Theme, cores: &[f32]) -> Div {
     }
 }
 
-/// 磁盘卷容量：已用比例条 + 可用空间；剩余低于告警阈值时红色着色
+/// 磁盘卷容量：已用比例条（gpui-kit Progress）+ 可用空间；
+/// 剩余低于告警阈值时用主题 danger 色着色
 fn volumes_card(theme: &Theme, vols: &[sampler::Volume]) -> Div {
     const GB: f64 = 1024.0 * 1024.0 * 1024.0;
     let mut card = card_shell(theme).child(caption(theme, tr("磁盘卷容量", "Volume capacity")));
     if vols.is_empty() {
         return card.child(
             div()
-                .text_size(px(11.))
+                .text_size(px(12.))
                 .text_color(theme.muted_foreground)
                 .child(tr("未读取到磁盘卷", "No volumes found")),
         );
     }
-    for v in vols.iter().take(VOLUME_ROWS) {
+    for (ix, v) in vols.iter().take(VOLUME_ROWS).enumerate() {
         let used = sampler::capacity_used_pct(v.total, v.avail).unwrap_or(0.0);
         let free = 100.0 - used;
         let low = free < alert::DISK_FREE_LOW_PCT;
         let (name_color, bar_color): (Hsla, Hsla) = if low {
-            (rgb(0xff453a).into(), rgb(0xff453a).into())
+            (theme.danger, theme.danger)
         } else {
+            // 品牌数据色：磁盘紫（与主页 / 详情折线同色系）
             (theme.foreground, rgb(0xbf5af2).into())
         };
         card = card.child(
@@ -422,33 +516,52 @@ fn volumes_card(theme: &Theme, vols: &[sampler::Volume]) -> Div {
                     div()
                         .flex()
                         .justify_between()
+                        .items_center()
+                        .gap_2()
                         .text_size(px(12.))
-                        .child(div().text_color(name_color).child(SharedString::from(v.mount.clone())))
+                        // 挂载点超长时截断，右侧容量文本保持完整不被挤掉
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(name_color)
+                                .child(SharedString::from(v.mount.clone())),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
                                 .text_color(theme.muted_foreground)
                                 .child(SharedString::from(format!(
                                     "{} {:.1} GB / {:.0} GB",
-                                    tr("可用", "free"),
+                                    tr("可用", "Free"),
                                     v.avail as f64 / GB,
                                     v.total as f64 / GB
                                 ))),
                         ),
                 )
                 .child(
-                    div()
-                        .w_full()
-                        .h(px(6.))
-                        .rounded(px(3.))
-                        .bg(theme.muted)
-                        .child(
-                            div()
-                                .h_full()
-                                .w(relative((used / 100.0).clamp(0.0, 1.0) as f32))
-                                .rounded(px(3.))
-                                .bg(bar_color),
-                        ),
+                    Progress::new(SharedString::from(format!("vol-bar-{ix}")))
+                        .small()
+                        .value(used.clamp(0.0, 100.0) as f32)
+                        .color(bar_color)
+                        .accessibility_label(SharedString::from(format!(
+                            "{} {:.0}%",
+                            v.mount,
+                            used.clamp(0.0, 100.0)
+                        ))),
                 ),
+        );
+    }
+    // 超出展示上限的卷用一行摘要提示，不静默丢失信息
+    if vols.len() > VOLUME_ROWS {
+        let more = vols.len() - VOLUME_ROWS;
+        let text = tr("另有 {n} 个卷", "{n} more volumes").replace("{n}", &more.to_string());
+        card = card.child(
+            div()
+                .text_size(px(12.))
+                .text_color(theme.muted_foreground)
+                .child(SharedString::from(text)),
         );
     }
     card
