@@ -14,8 +14,8 @@ use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSCellImagePosition, NSEvent, NSFont, NSImage,
     NSStatusBar, NSStatusBarButton, NSStatusItem, NSFontWeightRegular,
 };
+use objc2_core_foundation::{CFAttributedString, CFRetained};
 use objc2_core_graphics::{CGContext, CGColorSpace, CGLineCap, CGBitmapContextCreateImage};
-use objc2_core_foundation::CFAttributedString;
 use objc2_core_text::CTLine;
 use objc2_foundation::{
     NSMutableAttributedString, NSRange, NSPoint, NSRect, NSSize, NSString, NSTimer,
@@ -33,6 +33,36 @@ thread_local! {
     static STATUS_BUTTON: RefCell<Option<Retained<NSStatusBarButton>>> = const { RefCell::new(None) };
     /// NSStatusBar 不保留 status item 的强引用——必须自己长期持有，否则 item 立即从菜单栏消失
     static STATUS_ITEM: RefCell<Option<Retained<NSStatusItem>>> = const { RefCell::new(None) };
+    /// 按钮 target 是 AppKit 的弱引用，需与状态栏同生命周期持有（替代 mem::forget 泄漏）
+    static CLICK_TARGET: RefCell<Option<Retained<ClickTarget>>> = const { RefCell::new(None) };
+    /// 菜单栏文字字体缓存（等宽数字 8.5pt @2x → 17px）
+    static STATUS_FONT: RefCell<Option<Retained<NSFont>>> = const { RefCell::new(None) };
+    /// 位图上下文色彩空间缓存
+    static BITMAP_SPACE: RefCell<Option<CFRetained<CGColorSpace>>> = const { RefCell::new(None) };
+    /// 位图像素缓冲复用（按最大宽度增长、每 tick 只清零可见区域）
+    static BITMAP_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// 取缓存的菜单栏字体（首次创建后复用，避免每 2s 重建字体对象）
+fn cached_font() -> Retained<NSFont> {
+    STATUS_FONT.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        slot.get_or_insert_with(|| unsafe {
+            NSFont::monospacedDigitSystemFontOfSize_weight(17.0, NSFontWeightRegular)
+        })
+        .clone()
+    })
+}
+
+/// 取缓存的 DeviceRGB 色彩空间
+fn cached_bitmap_space() -> Option<CFRetained<CGColorSpace>> {
+    BITMAP_SPACE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = CGColorSpace::new_device_rgb();
+        }
+        slot.clone()
+    })
 }
 
 /// 点击事件通道：AppKit 回调发、GPUI 前台任务收。空闲时零唤醒。
@@ -115,8 +145,8 @@ fn status_item_image(
     const PAD: f64 = 2.0;
 
     unsafe {
-        // 文本项：等宽数字 8.5pt @2x → 17px
-        let font = NSFont::monospacedDigitSystemFontOfSize_weight(17.0, NSFontWeightRegular);
+        // 文本项：等宽数字 8.5pt @2x → 17px（字体与色彩空间缓存复用）
+        let font = cached_font();
         let font_any: &AnyObject = &*(Retained::as_ptr(&font) as *const AnyObject);
         let font_key = NSString::from_str("NSFont");
         let make_line = |text: &str| {
@@ -129,7 +159,8 @@ fn status_item_image(
                 font_any,
                 NSRange {
                     location: 0,
-                    length: text.chars().count(),
+                    // NSRange 用 UTF-16 编码单元计数（中文/emoji 下也正确）
+                    length: text.encode_utf16().count(),
                 },
             );
             // NSAttributedString → CFAttributedString（toll-free 桥接）
@@ -139,16 +170,22 @@ fn status_item_image(
             let w = line.typographic_bounds(std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
             (line, w, a)
         };
-        // 两行堆叠：上行 / 下行各自一条 CTLine（属性串随之保活）
+        // 两行堆叠：上行 / 下行各自一条 CTLine（属性串随之保活）。
+        // 只有对应显示项启用时才构造属性串与 CTLine，避免每 tick 无谓的 4 条文本排版
         let stacked = |top: &str, bottom: &str| {
             let t = make_line(top);
             let b = make_line(bottom);
             (t, b)
         };
-        let net = stacked(&fmt_speed(snap.tx), &fmt_speed(snap.rx));
-        let disk = stacked(&fmt_speed(snap.disk_write), &fmt_speed(snap.disk_read));
-        let net_w = net.0.1.max(net.1.1).ceil();
-        let disk_w = disk.0.1.max(disk.1.1).ceil();
+        // 顺序约定：网速上行(tx)/下行(rx) 在上→下；磁盘读(read)/写(write) 在上→下
+        let net = items
+            .has(StatusKind::Net)
+            .then(|| stacked(&fmt_speed(snap.tx), &fmt_speed(snap.rx)));
+        let disk = items
+            .has(StatusKind::Disk)
+            .then(|| stacked(&fmt_speed(snap.disk_read), &fmt_speed(snap.disk_write)));
+        let net_w = net.as_ref().map_or(0.0, |n| n.0.1.max(n.1.1).ceil());
+        let disk_w = disk.as_ref().map_or(0.0, |d| d.0.1.max(d.1.1).ceil());
         let width_of = |k: StatusKind| match k {
             StatusKind::Cpu => CPU_W,
             StatusKind::Mem => BAR_W,
@@ -163,49 +200,80 @@ fn status_item_image(
             x += width_of(k) + GAP;
         }
         let total_w = (x - GAP + PAD).ceil() as usize;
+        let need = total_w * H * 4;
 
-        let space = CGColorSpace::new_device_rgb()?;
-        let mut buf = vec![0u8; total_w * H * 4];
-        let ctx_ptr = cg_shim::CGBitmapContextCreate(
-            buf.as_mut_ptr() as *mut c_void,
-            total_w,
-            H,
-            8,
-            total_w * 4,
-            &*space as *const _ as *const c_void,
-            1, // kCGImageAlphaPremultipliedLast
-        );
-        if ctx_ptr.is_null() {
-            return None;
-        }
-        let ctx = &*(ctx_ptr as *const CGContext);
-        CGContext::set_line_cap(Some(ctx), CGLineCap::Round);
+        let space = cached_bitmap_space()?;
+        // 位图缓冲复用：长度不足才扩容，其余情况只清零本帧用到的区域
+        BITMAP_BUF.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            if buf.len() < need {
+                buf.resize(need, 0);
+            } else {
+                buf[..need].fill(0);
+            }
+            let ctx_ptr = cg_shim::CGBitmapContextCreate(
+                buf.as_mut_ptr() as *mut c_void,
+                total_w,
+                H,
+                8,
+                total_w * 4,
+                &*space as *const CGColorSpace as *const c_void,
+                1, // kCGImageAlphaPremultipliedLast
+            );
+            let ctx_ptr = NonNull::new(ctx_ptr.cast::<CGContext>())?;
+            // SAFETY: CGBitmapContextCreate 返回 +1 引用；CFRetained 接管所有权，
+            // 所有返回路径（含 ?）都在 Drop 时释放上下文，避免每 tick 泄漏
+            let ctx_owned = CFRetained::from_raw(ctx_ptr);
+            let ctx = &*ctx_owned;
+            CGContext::set_line_cap(Some(ctx), CGLineCap::Round);
 
-        for (k, x) in placed {
-            match k {
-                StatusKind::Cpu => draw_cpu_trend(ctx, cpu, x, CPU_W),
-                StatusKind::Mem => draw_mem_bar(ctx, snap, x, BAR_W),
-                StatusKind::Net => {
-                    draw_stacked(ctx, (&*net.0.0, net.0.1), (&*net.1.0, net.1.1), x, net_w)
-                }
-                StatusKind::Disk => {
-                    draw_stacked(ctx, (&*disk.0.0, disk.0.1), (&*disk.1.0, disk.1.1), x, disk_w)
+            for (k, x) in placed {
+                match k {
+                    StatusKind::Cpu => draw_cpu_trend(ctx, cpu, x, CPU_W),
+                    StatusKind::Mem => draw_mem_bar(ctx, snap, x, BAR_W),
+                    StatusKind::Net => {
+                        if let Some(net) = &net {
+                            draw_stacked(
+                                ctx,
+                                (&*net.0.0, net.0.1),
+                                (&*net.1.0, net.1.1),
+                                x,
+                                net_w,
+                            );
+                        }
+                    }
+                    StatusKind::Disk => {
+                        if let Some(disk) = &disk {
+                            draw_stacked(
+                                ctx,
+                                (&*disk.0.0, disk.0.1),
+                                (&*disk.1.0, disk.1.1),
+                                x,
+                                disk_w,
+                            );
+                        }
+                    }
                 }
             }
-        }
 
-        let img_retained = CGBitmapContextCreateImage(Some(ctx))?;
-        let cg_img = &*img_retained;
-        let image = NSImage::initWithCGImage_size(
-            NSImage::alloc(),
-            cg_img,
-            NSSize {
-                width: total_w as f64 / 2.0,
-                height: H as f64 / 2.0,
-            },
-        );
-        image.setTemplate(true);
-        Some(image)
+            // CGBitmapContextCreateImage 返回 +1 引用的 CGImage，由 CFRetained 独立持有
+            // （与上下文所有权互不影响，避免 double free）
+            let img_retained = CGBitmapContextCreateImage(Some(ctx))?;
+            let cg_img = &*img_retained;
+            let image = NSImage::initWithCGImage_size(
+                NSImage::alloc(),
+                cg_img,
+                NSSize {
+                    width: total_w as f64 / 2.0,
+                    height: H as f64 / 2.0,
+                },
+            );
+            image.setTemplate(true);
+            // 上下文先于缓冲借用结束释放
+            drop(ctx_owned);
+            drop(img_retained);
+            Some(image)
+        })
     }
 }
 
@@ -314,7 +382,7 @@ pub fn redraw() {
 }
 
 /// 创建状态栏 item + 点击桥接 + 采样定时器（主装配调用一次）
-pub fn setup(t0: Instant) {
+pub fn setup(_t0: Instant) {
     let mtm = MainThreadMarker::new().expect("StatBar 必须在主线程启动");
 
     let app = NSApplication::sharedApplication(mtm);
@@ -336,9 +404,9 @@ pub fn setup(t0: Instant) {
         button.setAction(Some(sel!(toggle)));
     }
 
-    // 桥接对象与按钮需长期存活
+    // 桥接对象与按钮需长期存活（thread_local 持有，随进程/主线程释放）
     STATUS_BUTTON.with(|slot| *slot.borrow_mut() = Some(button));
-    std::mem::forget(target);
+    CLICK_TARGET.with(|slot| *slot.borrow_mut() = Some(target));
 
     // 主 runloop 定时器驱动采样（gpui 的事件循环同样泵主 runloop，NSTimer 照常触发）
     let button_for_tick = STATUS_BUTTON.with(|slot| slot.borrow().as_ref().unwrap().clone());
@@ -348,6 +416,4 @@ pub fn setup(t0: Instant) {
         refresh(&button_for_tick);
     });
     unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(sampler::TICK_SECS, true, &tick) };
-
-    eprintln!("[statbar] 状态栏就绪: {:?}", t0.elapsed());
 }

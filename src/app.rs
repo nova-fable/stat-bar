@@ -44,6 +44,16 @@ pub enum PanelCmd {
 
 /// 面板宽度
 pub const PANEL_W: f32 = 360.0;
+/// 面板高度相对显示器可用高度的安全边距（避免窗口贴边/超出屏幕）
+const PANEL_SAFE_MARGIN: f32 = 16.0;
+/// 高度下限（极端小屏仍保留可交互区域，内容可滚动）
+const PANEL_MIN_H: f32 = 160.0;
+
+/// 把目标高度 clamp 到当前显示器可用高度内（减去安全边距）
+fn clamp_panel_height(target_h: f32, visible_h: f32) -> f32 {
+    target_h.min((visible_h - PANEL_SAFE_MARGIN).max(PANEL_MIN_H))
+}
+
 /// 各视图高度（切换视图时联动窗口高度）
 pub const VIEW_HOME_H: f32 = 686.0;
 pub const VIEW_SETTINGS_H: f32 = 986.0;
@@ -78,6 +88,25 @@ thread_local! {
     static PANEL_VIEW: RefCell<Option<Entity<PanelView>>> = const { RefCell::new(None) };
 }
 
+// 毛玻璃同步缓存（按窗口原生句柄为键）：同窗口同参数跳过，避免每帧遍历 AppKit 视图树 /
+// 重复调用 DWM API；新窗口句柄不同或面板关闭时清空，保证首帧一定应用用户保存的透明度
+#[cfg(target_os = "macos")]
+thread_local! {
+    static GLASS_MAC_LAST: RefCell<Option<(usize, f64)>> = const { RefCell::new(None) };
+}
+#[cfg(target_os = "windows")]
+thread_local! {
+    static GLASS_WIN_LAST: RefCell<Option<(usize, f64, bool)>> = const { RefCell::new(None) };
+}
+
+/// 面板窗口关闭 / 重开时失效毛玻璃缓存
+fn invalidate_glass_cache() {
+    #[cfg(target_os = "macos")]
+    GLASS_MAC_LAST.with(|c| *c.borrow_mut() = None);
+    #[cfg(target_os = "windows")]
+    GLASS_WIN_LAST.with(|c| *c.borrow_mut() = None);
+}
+
 /// 面板打开时的初始视图：测速在后台跑着就回到测速视图，否则回主页。
 /// 打开前只取一次，同时用于初始窗口高度，避免两者不一致。
 pub fn initial_view() -> View {
@@ -106,6 +135,21 @@ pub fn toggle_panel(cx: &mut App) {
             return;
         }
     }
+    // 先把 PANEL_HANDLE 取出再关闭旧窗口，避免借用守卫跨越 cx.open_window / 窗口回调
+    let existing = PANEL_HANDLE.with(|cell| cell.borrow_mut().take());
+    if let Some(handle) = existing {
+        // 窗口若已被系统自动关闭，update 会报错 → 走重新打开
+        let still_open = handle
+            .update(cx, |_root, window, _cx| window.remove_window())
+            .is_ok();
+        PANEL_VIEW.with(|c| *c.borrow_mut() = None);
+        invalidate_glass_cache();
+        ui::release_view_resources();
+        if still_open {
+            return;
+        }
+    }
+
     // 单次取值：初始视图与其高度必须来自同一次判断
     let target = initial_view();
     let bounds = panel_bounds(cx, view_h(&target));
@@ -122,53 +166,44 @@ pub fn toggle_panel(cx: &mut App) {
         ..Default::default()
     };
 
-    PANEL_HANDLE.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let should_open = match slot.take() {
-            Some(handle) => {
-                // 窗口若已被系统自动关闭，update 会报错 → 走重新打开
-                let gone = handle
-                    .update(cx, |_root, window, _cx| window.remove_window())
-                    .is_err();
-                if !gone {
-                    ui::release_view_resources();
-                }
-                gone
-            }
-            None => true,
-        };
-        if should_open {
-            // 根视图背景透明：gpui-component 的根插件会把整窗铺满不透明主题底色，
-            // 盖住毛玻璃层与面板底色，透明度因此不可见；这里用 Root 自身的样式覆盖它
-            let mut built = None;
-            match cx.open_window(options, |window, cx| {
-                let view = cx.new(|cx| PanelView::new(window, cx, target));
-                built = Some(view.clone());
-                cx.new(|cx| {
-                    let mut root = gpui_kit::base::Root::new(view, window, cx);
-                    *root.style() = gpui_kit::StyleRefinement::default().bg(gpui_kit::transparent_black());
-                    root
-                })
-            }) {
-                Ok(handle) => {
-                    *slot = Some(handle.into());
-                    PANEL_VIEW.with(|c| *c.borrow_mut() = built);
-                }
-                Err(e) => eprintln!("[statbar] 打开面板失败: {e}"),
-            }
+    invalidate_glass_cache();
+    // 根视图背景透明：gpui-component 的根插件会把整窗铺满不透明主题底色，
+    // 盖住毛玻璃层与面板底色，透明度因此不可见；这里用 Root 自身的样式覆盖它
+    let mut built = None;
+    match cx.open_window(options, |window, cx| {
+        let view = cx.new(|cx| PanelView::new(window, cx, target));
+        built = Some(view.clone());
+        cx.new(|cx| {
+            let mut root = gpui_kit::base::Root::new(view, window, cx);
+            *root.style() = gpui_kit::StyleRefinement::default().bg(gpui_kit::transparent_black());
+            root
+        })
+    }) {
+        Ok(handle) => {
+            PANEL_HANDLE.with(|c| *c.borrow_mut() = Some(handle.into()));
+            PANEL_VIEW.with(|c| *c.borrow_mut() = built);
         }
-    });
+        Err(e) => eprintln!("[statbar] 打开面板失败: {e}"),
+    }
 }
 
-/// 关闭面板（后续通过窗口失焦或 Esc 实现）
-#[allow(dead_code)]
+/// 面板唯一关闭入口：移除窗口 + 清空句柄/视图引用 + 释放视图资源。
+/// 任何关闭路径（失焦、状态栏/托盘切换、UI 主动关闭）都应走这里或做等价清理。
 pub fn close_panel(cx: &mut App) {
-    if let Some(handle) = panel_handle() {
+    let handle = PANEL_HANDLE.with(|c| c.borrow_mut().take());
+    if let Some(handle) = handle {
         let _ = handle.update(cx, |_, window, _| window.remove_window());
-        PANEL_HANDLE.with(|c| *c.borrow_mut() = None);
-        PANEL_VIEW.with(|c| *c.borrow_mut() = None);
-        ui::release_view_resources();
     }
+    PANEL_VIEW.with(|c| *c.borrow_mut() = None);
+    invalidate_glass_cache();
+    ui::release_view_resources();
+}
+
+/// 退出前统一清理运行时资源：中止测速子进程、释放视图资源（明细枚举 / 温度线程）。
+/// 主线程退出路径（托盘/菜单退出、窗口内退出按钮）都应在 quit 前调用。
+pub fn shutdown_runtime() {
+    crate::nettest::abort();
+    ui::release_view_resources();
 }
 
 /// 面板失焦即收起（点面板外任何位置、切换应用）。
@@ -190,6 +225,8 @@ pub fn dismiss_on_deactivate(window: &mut Window) {
     }
     window.remove_window();
     PANEL_HANDLE.with(|c| *c.borrow_mut() = None);
+    PANEL_VIEW.with(|c| *c.borrow_mut() = None);
+    invalidate_glass_cache();
     ui::release_view_resources();
 }
 
@@ -300,6 +337,11 @@ fn sync_glass_alpha_mac(window: &mut Window, alpha: f32) {
     };
     // 磨砂强度：alpha 下限 0.3 → 0（无磨砂），1.0 → 1（全磨砂）
     let frost = ((alpha - 0.3) / 0.7).clamp(0.0, 1.0) as f64;
+    // 以原生视图地址为窗口键：同一窗口参数未变直接返回，避免每帧遍历视图树
+    let key = h.ns_view.as_ptr() as usize;
+    if GLASS_MAC_LAST.with(|c| *c.borrow()) == Some((key, frost)) {
+        return;
+    }
     // SAFETY: 主线程访问 AppKit 视图树；ns_view 是 gpui 的渲染视图（VIEW_CLASS），
     // 毛玻璃视图是它的同层兄弟节点——必须从父视图（窗口 contentView）开始向下找
     unsafe {
@@ -307,29 +349,42 @@ fn sync_glass_alpha_mac(window: &mut Window, alpha: f32) {
         // Retained 先绑定再借用（临时值不能跨语句存活）
         let parent = native_view.superview();
         let start: &NSView = parent.as_deref().unwrap_or(native_view);
-        set_effect_alpha(start, frost);
+        if set_effect_alpha(start, frost) {
+            GLASS_MAC_LAST.with(|c| *c.borrow_mut() = Some((key, frost)));
+        } else {
+            // 未找到模糊层：只警告一次，不缓存（后续帧继续尝试）
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::SeqCst) {
+                eprintln!("[statbar] 未找到毛玻璃视图，透明度不可调");
+            }
+        }
     }
 }
 
-/// 递归查找毛玻璃视图（NSVisualEffectView 及 gpui 的 BlurredView 子类）并设置透明度
+/// 递归查找毛玻璃视图（NSVisualEffectView 及 gpui 的 BlurredView 子类）并设置透明度；
+/// 返回是否找到并写入
 #[cfg(target_os = "macos")]
-unsafe fn set_effect_alpha(view: &NSView, alpha: f64) {
+unsafe fn set_effect_alpha(view: &NSView, alpha: f64) -> bool {
     if view.isKindOfClass(NSVisualEffectView::class()) {
-        // 仅在数值变化时写入并记日志（render 每 2s 调用一次，避免刷屏）
         if (view.alphaValue() - alpha).abs() > 0.001 {
             view.setAlphaValue(alpha);
-            eprintln!("[statbar] 毛玻璃层磨砂强度 → {:.2}", alpha);
         }
-        return;
+        return true;
     }
     for sub in view.subviews().iter() {
-        set_effect_alpha(&sub, alpha);
+        if set_effect_alpha(&sub, alpha) {
+            return true;
+        }
     }
+    false
 }
 
 /// Windows：gpui 的 Blurred 在窗口创建时已启用 Acrylic（AccentPolicy state=4），
 /// 这里把滑条透明度映射为 acrylic 渐变 tint 的 alpha——与 macOS 相同的 frost 公式
-/// （滑条 30% 下限 = 无磨砂全透明，100% = 全强度毛玻璃）。仅数值变化时写入。
+/// （滑条 30% 下限 = 无磨砂全透明，100% = 全强度毛玻璃）。
+/// tint 颜色随当前主题明暗变化：亮色主题用浅色（0xF2F2F2）、暗色用深色（0x202020）。
+/// 缓存按窗口句柄 + 强度 + 亮暗区分，新窗口首帧必然应用一次。
 #[cfg(target_os = "windows")]
 fn sync_glass_alpha_win(window: &mut Window, alpha: f32) {
     let Ok(handle) = window.window_handle() else {
@@ -339,19 +394,19 @@ fn sync_glass_alpha_win(window: &mut Window, alpha: f32) {
         return;
     };
     let hwnd = h.hwnd.get() as isize as *mut core::ffi::c_void;
+    let key = hwnd as usize;
 
     // 磨砂强度：alpha 下限 0.3 → 0（无磨砂），1.0 → 1（全磨砂）
     let frost = ((alpha - 0.3) / 0.7).clamp(0.0, 1.0) as f64;
-    // render 每 2s 调用一次，仅在数值变化时写入
-    static LAST_FROST: std::sync::Mutex<Option<f64>> = std::sync::Mutex::new(None);
-    {
-        let mut last = LAST_FROST.lock().unwrap();
-        if *last == Some(frost) {
-            return;
-        }
-        *last = Some(frost);
+    // 主题极性：ui 层 reconcile_skin 已保证面板底色极性与主题亮/暗一致，
+    // 以底色亮度判断当前主题（app 层拿不到 cx，故不直接读 cx.theme()）
+    let skin = ui::panel_skin();
+    let light = 0.2126 * skin.base[0] + 0.7152 * skin.base[1] + 0.0722 * skin.base[2] > 0.5;
+    if GLASS_WIN_LAST.with(|c| *c.borrow()) == Some((key, frost, light)) {
+        return;
     }
-    let ok = unsafe { set_acrylic_gradient(hwnd, frost) };
+    GLASS_WIN_LAST.with(|c| *c.borrow_mut() = Some((key, frost, light)));
+    let ok = unsafe { set_acrylic_gradient(hwnd, frost, light) };
     if !ok {
         // 系统策略拒绝等场景：毛玻璃退化为 gpui 创建时的默认 Acrylic，只提示一次
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -408,18 +463,19 @@ fn resolve_set_window_composition_attribute() -> Option<SetWindowCompositionAttr
     })
 }
 
-/// 重设 Acrylic：渐变 tint = 中性深灰 + alpha=frost（ARGB 打包）
+/// 重设 Acrylic：渐变 tint = 按主题极性取浅色/深色 + alpha=frost（ARGB 打包）
 /// SAFETY: hwnd 来自 gpui 的合法 Win32 窗口句柄；policy 在栈上存活到调用结束
 #[cfg(target_os = "windows")]
-unsafe fn set_acrylic_gradient(hwnd: *mut core::ffi::c_void, frost: f64) -> bool {
+unsafe fn set_acrylic_gradient(hwnd: *mut core::ffi::c_void, frost: f64, light: bool) -> bool {
     let Some(set_attr) = resolve_set_window_composition_attribute() else {
         return false;
     };
     let tint_alpha = (frost * 255.0).round() as u32;
+    let tint: u32 = if light { 0xF2F2F2 } else { 0x202020 };
     let mut policy = AccentPolicy {
         accent_state: 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
         accent_flags: 2,
-        gradient_color: (tint_alpha << 24) | 0x202020,
+        gradient_color: (tint_alpha << 24) | tint,
         animation_id: 0,
     };
     let mut data = WindowCompositionAttribData {
@@ -430,7 +486,8 @@ unsafe fn set_acrylic_gradient(hwnd: *mut core::ffi::c_void, frost: f64) -> bool
     set_attr(hwnd, &mut data) != 0
 }
 
-/// macOS：以状态栏按钮为锚点计算面板位置（gpui 坐标系原点在左上）
+/// macOS：以状态栏按钮为锚点计算面板位置（gpui 坐标系原点在左上）；
+/// 高度 clamp 到按钮所在屏幕的可用高度（visibleFrame）内，避免超出小屏
 #[cfg(target_os = "macos")]
 fn panel_bounds(_cx: &mut App, target_h: f32) -> Bounds<Pixels> {
     let mtm = MainThreadMarker::new().expect("main thread");
@@ -442,10 +499,12 @@ fn panel_bounds(_cx: &mut App, target_h: f32) -> Bounds<Pixels> {
         let Some(window) = button.window() else {
             return fallback_bounds(mtm, target_h);
         };
-        // 按钮所在屏幕的全局 frame（AppKit 左下原点）
-        let Some(screen_frame) = window.screen().map(|s| s.frame()) else {
+        // 按钮所在屏幕的全局 frame / 可用区域（AppKit 左下原点）
+        let Some(screen) = window.screen() else {
             return fallback_bounds(mtm, target_h);
         };
+        let screen_frame = screen.frame();
+        let visible_frame = screen.visibleFrame();
         let f: NSRect = window.frame();
 
         // 状态栏窗口在布局完成前会报告退化 frame（如 122x0）——此时退回屏幕右上角
@@ -461,15 +520,10 @@ fn panel_bounds(_cx: &mut App, target_h: f32) -> Bounds<Pixels> {
         // y：AppKit（左下原点）→ CG/gpui（左上原点）换算，参照主屏高度（坐标系原点所在屏）
         let primary_h = primary_screen_height(mtm).unwrap_or(screen_frame.size.height);
         let y_top = primary_h - f.origin.y - f.size.height;
-        eprintln!(
-            "[statbar] 按钮窗口 frame=({:.0},{:.0},{:.0}x{:.0}) 屏=({:.0},{:.0} {:.0}x{:.0}) → 面板 ({:.0},{:.0})",
-            f.origin.x, f.origin.y, f.size.width, f.size.height,
-            screen_frame.origin.x, screen_frame.origin.y,
-            screen_frame.size.width, screen_frame.size.height, x, y_top
-        );
+        let h = clamp_panel_height(target_h, visible_frame.size.height as f32);
         Bounds {
             origin: point(px(x), px(y_top as f32 + 4.0)),
-            size: size(px(PANEL_W), px(target_h)),
+            size: size(px(PANEL_W), px(h)),
         }
     })
 }
@@ -477,7 +531,7 @@ fn panel_bounds(_cx: &mut App, target_h: f32) -> Bounds<Pixels> {
 /// Windows：以托盘图标矩形为锚点计算面板位置。
 /// 托盘事件携带的矩形是屏幕物理像素，而 gpui 的显示器边界是逻辑像素——
 /// 用图标所在监视器的 DPI 换算成逻辑像素后再定位；Win32 全局屏幕坐标
-/// 原点已在左上，无需坐标系换算。
+/// 原点已在左上，无需坐标系换算。高度 clamp 到工作区可用高度内。
 #[cfg(target_os = "windows")]
 fn panel_bounds(cx: &mut App, target_h: f32) -> Bounds<Pixels> {
     let Some((px_x, px_y, px_w, px_h)) = tray::last_icon_rect() else {
@@ -514,18 +568,18 @@ fn panel_bounds(cx: &mut App, target_h: f32) -> Bounds<Pixels> {
     let x = (cx_l - PANEL_W / 2.0)
         .max(vx + 8.0)
         .min((vx + vw - PANEL_W - 8.0).max(vx + 8.0));
+    let h = clamp_panel_height(target_h, vh);
     // 任务栏在顶部（图标贴工作区上缘）→ 面板往下排；常见底部任务栏 → 面板往上排
     let y = if iy <= vy + 2.0 {
         vy + ih + 6.0
     } else {
-        vy + vh - target_h - 6.0
+        vy + vh - h - 6.0
     };
-    eprintln!(
-        "[statbar] 托盘图标 rect=({ix:.0},{iy:.0} {iw:.0}x{ih:.0}) 缩放={scale:.2} 工作区=({vx:.0},{vy:.0} {vw:.0}x{vh:.0}) → 面板 ({x:.0},{y:.0})"
-    );
+    let y_max = (vy + vh - h - 8.0).max(vy + 8.0);
+    let y = y.clamp(vy + 8.0, y_max);
     Bounds {
         origin: point(px(x), px(y)),
-        size: size(px(PANEL_W), px(target_h)),
+        size: size(px(PANEL_W), px(h)),
     }
 }
 
@@ -562,34 +616,52 @@ fn fallback_bounds_win(cx: &mut App, target_h: f32) -> Bounds<Pixels> {
         };
     };
     let vis = disp.visible_bounds();
-    let x = vis.origin.x.as_f32() + vis.size.width.as_f32() - PANEL_W - 8.0;
-    let y = vis.origin.y.as_f32() + vis.size.height.as_f32() - target_h - 8.0;
+    let vx = vis.origin.x.as_f32();
+    let vy = vis.origin.y.as_f32();
+    let vw = vis.size.width.as_f32();
+    let vh = vis.size.height.as_f32();
+    let x = vx + vw - PANEL_W - 8.0;
+    let h = clamp_panel_height(target_h, vh);
+    let y = (vy + vh - h - 8.0).max(vy + 8.0);
     Bounds {
         origin: point(px(x), px(y)),
-        size: size(px(PANEL_W), px(target_h)),
+        size: size(px(PANEL_W), px(h)),
     }
 }
 
 /// 主屏高度：AppKit 全局坐标系的原点所在屏（frame 原点为 (0,0)）
 #[cfg(target_os = "macos")]
 fn primary_screen_height(mtm: MainThreadMarker) -> Option<f64> {
-    NSScreen::screens(mtm)
-        .iter()
-        .find(|s| s.frame().origin.x == 0.0 && s.frame().origin.y == 0.0)
-        .map(|s| s.frame().size.height)
+    primary_screen_frame(mtm).map(|f| f.size.height)
 }
 
-/// 回退位置：主屏右上角、紧贴状态栏下方
+/// 主屏可用高度（visibleFrame：排除菜单栏与 Dock）
+#[cfg(target_os = "macos")]
+fn primary_screen_visible_height(mtm: MainThreadMarker) -> Option<f64> {
+    NSScreen::screens(mtm)
+        .iter()
+        .find(|s| {
+            let f = s.frame();
+            f.origin.x == 0.0 && f.origin.y == 0.0
+        })
+        .map(|s| s.visibleFrame().size.height)
+}
+
+/// 回退位置：主屏右上角、紧贴状态栏下方（高度同样 clamp 到可用高度）
 #[cfg(target_os = "macos")]
 fn fallback_bounds(mtm: MainThreadMarker, target_h: f32) -> Bounds<Pixels> {
     let frame = primary_screen_frame(mtm)
         .or_else(|| NSScreen::mainScreen(mtm).map(|s| s.frame()));
+    let visible_h = primary_screen_visible_height(mtm)
+        .or_else(|| NSScreen::mainScreen(mtm).map(|s| s.visibleFrame().size.height))
+        .unwrap_or_else(|| frame.map(|f| f.size.height).unwrap_or(900.0));
     let (scr_x, scr_w) = frame
         .map(|f| (f.origin.x, f.size.width))
         .unwrap_or((0.0, 1440.0));
+    let h = clamp_panel_height(target_h, visible_h as f32);
     Bounds {
         origin: point(px((scr_x + scr_w - PANEL_W as f64 - 8.0) as f32), px(4.0)),
-        size: size(px(PANEL_W), px(target_h)),
+        size: size(px(PANEL_W), px(h)),
     }
 }
 
@@ -598,7 +670,10 @@ fn fallback_bounds(mtm: MainThreadMarker, target_h: f32) -> Bounds<Pixels> {
 fn primary_screen_frame(mtm: MainThreadMarker) -> Option<NSRect> {
     NSScreen::screens(mtm)
         .iter()
-        .find(|s| s.frame().origin.x == 0.0 && s.frame().origin.y == 0.0)
+        .find(|s| {
+            let f = s.frame();
+            f.origin.x == 0.0 && f.origin.y == 0.0
+        })
         .map(|s| s.frame())
 }
 
@@ -617,7 +692,10 @@ pub fn debug_open(cx: &mut App, view: Option<View>) {
                     });
                 }
                 if let Some(v) = panel_view() {
-                    v.update(app, |vv, _cx| vv.apply_view(target));
+                    v.update(app, |vv, cx| {
+                        vv.apply_view(target);
+                        cx.notify();
+                    });
                 }
             }
         });

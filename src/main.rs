@@ -54,6 +54,9 @@ use ui::{Resource, View};
 
 /// `--dump-json [--ticks N]`：无界面采样 N 轮（默认 2 轮，首轮为 CPU 差分基线），打印 JSON 后退出
 fn dump_json(args: &[String]) {
+    // 读取持久化设置（告警等）；CLI 采样只输出数据，不允许弹出系统通知
+    prefs::init_runtime();
+    prefs::suppress_alert_delivery();
     let ticks = args
         .iter()
         .position(|a| a == "--ticks")
@@ -82,9 +85,10 @@ fn dump_json(args: &[String]) {
 fn autostart_cli(args: &[String]) {
     let on = match args.get(1).map(String::as_str) {
         None => {
+            // CLI 查询直接探测真实状态并刷新缓存（用户可能手动改过注册表 / plist）
             println!(
                 "autostart: {}",
-                if autostart::is_enabled() { "on" } else { "off" }
+                if autostart::refresh_cache() { "on" } else { "off" }
             );
             return;
         }
@@ -117,10 +121,8 @@ fn main() {
         // 关闭即退出，见 gpui 的 QuitMode::Default）；退出只走托盘菜单的显式 quit
         .with_quit_mode(gpui_kit::QuitMode::Explicit)
         .with_assets(gpui_kit::assets::AllAssets);
-    eprintln!("[statbar] platform 初始化: {:?}", t0.elapsed());
 
     app.run(move |cx: &mut App| {
-        eprintln!("[statbar] gpui run 回调: {:?}", t0.elapsed());
         gpui_kit::init(cx);
         // 主题外观：恢复持久化的选择并应用（默认跟随系统，亮 / 暗可在设置切换）
         i18n::init();
@@ -144,6 +146,9 @@ fn main() {
             // Windows：托盘 + gpui 前台任务采样循环（主线程语义与 NSTimer 等价）
             tray::setup(t0);
             tray::set_cmd_channel(tx);
+            // 立即采样并刷新一次（与 macOS 对齐），避免托盘图标 / tooltip 前 2s 显示零值占位
+            sampler::tick();
+            tray::refresh();
             cx.spawn(async move |cx| loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs_f64(sampler::TICK_SECS))
@@ -161,6 +166,8 @@ fn main() {
                         let _ = cx.update(|app| app::toggle_panel(app));
                     }
                     PanelCmd::Quit => {
+                        // 统一退出清理：中止测速子进程 + 释放视图资源（明细枚举 / 温度线程）
+                        app::shutdown_runtime();
                         let _ = cx.update(|app| app.quit());
                     }
                 }
@@ -177,7 +184,14 @@ fn main() {
         } else if want("--open-net") {
             Some(View::Detail(Resource::Network))
         } else if want("--open-speed") {
-            Some(View::SpeedTest)
+            if nettest::SUPPORTED {
+                Some(View::SpeedTest)
+            } else {
+                eprintln!(
+                    "--open-speed 仅 macOS 支持，已忽略 / --open-speed is only supported on macOS, ignored"
+                );
+                None
+            }
         } else if want("--open-disk") {
             Some(View::Detail(Resource::Disk))
         } else if want("--open-settings") {

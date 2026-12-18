@@ -11,7 +11,6 @@ use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use image::{Rgba, RgbaImage};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::core::GUID;
@@ -22,7 +21,7 @@ use windows::Win32::UI::Shell::{
 
 use crate::app::PanelCmd;
 use crate::fmt::fmt_speed;
-use crate::i18n::tr;
+use crate::i18n::{tr, Lang};
 use crate::prefs::{self, StatusKind};
 use crate::sampler;
 
@@ -37,6 +36,14 @@ thread_local! {
     /// （与 macOS 的「NSStatusBar 不保留 status item 强引用」同款陷阱）。
     /// TrayIcon 在 Windows 上非 Send（内部 Rc），只在主线程访问（setup/refresh 均在主线程）。
     static TRAY: RefCell<Option<TrayIcon>> = const { RefCell::new(None) };
+    /// 菜单项句柄（语言切换时 set_text 原地更新，无需重建菜单）
+    static MENU_ITEMS: RefCell<Option<(MenuItem, MenuItem)>> = const { RefCell::new(None) };
+    /// 上次刷新菜单文案时的语言
+    static MENU_LANG: RefCell<Option<Lang>> = const { RefCell::new(None) };
+    /// 上次设置的 tooltip 文案（相同则跳过 set_tooltip）
+    static LAST_TOOLTIP: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// 托盘图标像素缓冲复用（64x64 RGBA，避免每 tick 分配 + 逐像素边界检查）
+    static ICON_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 /// 指令通道：托盘事件发、GPUI 前台任务收
@@ -75,13 +82,16 @@ pub fn last_icon_rect() -> Option<(f64, f64, f64, f64)> {
 }
 
 /// 创建托盘 + 注册点击/菜单桥接（主装配调用一次，必须在主线程）
-pub fn setup(t0: Instant) {
+pub fn setup(_t0: Instant) {
     let menu = Menu::new();
-    let show_item = MenuItem::with_id("show-panel", tr("显示面板", "Show Panel"), true, None);
-    let quit_item = MenuItem::with_id("quit", tr("退出", "Quit"), true, None);
+    let (show_text, quit_text) = menu_texts();
+    let show_item = MenuItem::with_id("show-panel", show_text, true, None);
+    let quit_item = MenuItem::with_id("quit", quit_text, true, None);
     if let Err(e) = menu.append_items(&[&show_item, &quit_item]) {
         eprintln!("[statbar] 托盘菜单创建失败: {e}");
     }
+    MENU_ITEMS.with(|cell| *cell.borrow_mut() = Some((show_item, quit_item)));
+    MENU_LANG.with(|cell| *cell.borrow_mut() = Some(crate::i18n::lang()));
 
     // 菜单事件 → 指令通道（muda 的 handler 是 Arc<dyn Fn + Send + Sync>）
     MenuEvent::set_event_handler(Some(Arc::new(move |ev: MenuEvent| {
@@ -120,6 +130,7 @@ pub fn setup(t0: Instant) {
 
     let snap = sampler::snapshot();
     let tooltip = tooltip_text(&snap);
+    LAST_TOOLTIP.with(|cell| *cell.borrow_mut() = Some(tooltip.clone()));
     let mut builder = TrayIconBuilder::new()
         // 左键发 Click 事件（由上方 handler 转 Toggle），右键才弹菜单
         .with_menu_on_left_click(false)
@@ -138,14 +149,56 @@ pub fn setup(t0: Instant) {
         }
     };
     TRAY.with(|cell| *cell.borrow_mut() = Some(tray));
-    eprintln!("[statbar] 托盘就绪: {:?}", t0.elapsed());
 }
 
-/// 采样一轮后刷新托盘图标与 tooltip（主线程采样循环调用）
+/// 菜单文案（随语言切换刷新）：左键/图标本身是切换面板，「显示/隐藏」与行为一致
+fn menu_texts() -> (&'static str, &'static str) {
+    (
+        tr("显示/隐藏面板", "Show / Hide Panel"),
+        tr("退出", "Quit"),
+    )
+}
+
+/// 语言变化时原地刷新托盘菜单项文本（无变化直接返回）
+fn refresh_menu_lang() {
+    let lang = crate::i18n::lang();
+    let changed = MENU_LANG.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if *slot == Some(lang) {
+            false
+        } else {
+            *slot = Some(lang);
+            true
+        }
+    });
+    if !changed {
+        return;
+    }
+    let (show, quit) = menu_texts();
+    MENU_ITEMS.with(|cell| {
+        if let Some((show_item, quit_item)) = cell.borrow().as_ref() {
+            show_item.set_text(show);
+            quit_item.set_text(quit);
+        }
+    });
+}
+
+/// 采样一轮后刷新托盘图标、tooltip 与菜单语言（主线程采样循环调用）
 pub fn refresh() {
+    refresh_menu_lang();
     let snap = sampler::snapshot();
     let hist = sampler::hist();
     let cpu: Vec<f32> = hist.cpu.iter().copied().collect();
+    let tooltip = tooltip_text(&snap);
+    let tooltip_changed = LAST_TOOLTIP.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.as_deref() == Some(tooltip.as_str()) {
+            false
+        } else {
+            *slot = Some(tooltip.clone());
+            true
+        }
+    });
     TRAY.with(|cell| {
         // 借用守卫先绑定，临时值不能在借用期间释放
         let guard = cell.borrow();
@@ -157,8 +210,10 @@ pub fn refresh() {
                 eprintln!("[statbar] 托盘图标更新失败: {e}");
             }
         }
-        if let Err(e) = tray.set_tooltip(Some(tooltip_text(&snap))) {
-            eprintln!("[statbar] 托盘 tooltip 更新失败: {e}");
+        if tooltip_changed {
+            if let Err(e) = tray.set_tooltip(Some(tooltip)) {
+                eprintln!("[statbar] 托盘 tooltip 更新失败: {e}");
+            }
         }
     });
 }
@@ -200,7 +255,8 @@ fn tooltip_text(snap: &sampler::Snapshot) -> String {
         .map(|k| match k {
             StatusKind::Cpu => format!("CPU {:.0}%", snap.cpu),
             StatusKind::Mem => format!("{} {:.0}%", tr("内存", "Memory"), snap.mem_pct),
-            StatusKind::Net => format!("↓{} ↑{}", fmt_speed(snap.rx), fmt_speed(snap.tx)),
+            // 读数顺序跨平台统一：上行(tx)在前、下行(rx)在后；磁盘读在前、写在后
+            StatusKind::Net => format!("↑{} ↓{}", fmt_speed(snap.tx), fmt_speed(snap.rx)),
             StatusKind::Disk => format!(
                 "{} ↓{} ↑{}",
                 tr("磁盘", "Disk"),
@@ -216,92 +272,113 @@ fn tooltip_text(snap: &sampler::Snapshot) -> String {
 
 /// 托盘位图：上半 CPU 迷你趋势（框线 + 蓝色折线），下半内存横向堆叠条（四段分类）。
 /// 托盘图标没有 macOS 的模板着色概念，直接用品牌数据色实色绘制。
+/// 像素直接写入 thread_local 复用的 RGBA 缓冲（按行/偏移写，无逐像素边界检查与分配）。
 fn tray_icon_image(cpu: &[f32], snap: &sampler::Snapshot) -> Option<tray_icon::Icon> {
-    let mut img = RgbaImage::new(ICON_PX, ICON_PX);
-
     // 品牌数据色（与面板图表一致）
-    const CPU_LINE: Rgba<u8> = Rgba([0x0a, 0x84, 0xff, 0xff]);
-    const FRAME: Rgba<u8> = Rgba([0x80, 0x80, 0x80, 0xd0]);
-    const WIRED: Rgba<u8> = Rgba([0x3e, 0xa6, 0xff, 0xff]);
-    const ACTIVE: Rgba<u8> = Rgba([0xff, 0x5c, 0x5c, 0xff]);
-    const COMPRESSED: Rgba<u8> = Rgba([0xa8, 0x65, 0xdb, 0xff]);
-    const AVAIL: Rgba<u8> = Rgba([0x98, 0x98, 0x9d, 0xff]);
+    const CPU_LINE: [u8; 4] = [0x0a, 0x84, 0xff, 0xff];
+    const FRAME: [u8; 4] = [0x80, 0x80, 0x80, 0xd0];
+    const WIRED: [u8; 4] = [0x3e, 0xa6, 0xff, 0xff];
+    const ACTIVE: [u8; 4] = [0xff, 0x5c, 0x5c, 0xff];
+    const COMPRESSED: [u8; 4] = [0xa8, 0x65, 0xdb, 0xff];
+    const AVAIL: [u8; 4] = [0x98, 0x98, 0x9d, 0xff];
 
-    // ---- 上半：CPU 迷你趋势框 + 折线 ----
-    let (top, bottom, left, right) = (6, 34, 2, ICON_PX as i32 - 3);
-    rect_frame(&mut img, left, top, right, bottom, FRAME);
-    polyline(
-        &mut img,
-        cpu,
-        left + 2,
-        right - 2,
-        top + 2,
-        bottom - 2,
-        CPU_LINE,
-    );
-
-    // ---- 下半：内存横向堆叠条（自左向右 内核/提交/分页池/可用）----
-    let (bar_top, bar_bottom) = (42, 58);
-    rect_frame(&mut img, left, bar_top, right, bar_bottom, FRAME);
-    let total = snap.mem_total_gb.max(0.001);
-    let inner_w = (right - 2) - (left + 2); // 内宽
-    let segs = [
-        (snap.wired_gb / total, WIRED),
-        (snap.active_gb / total, ACTIVE),
-        (snap.compressed_gb / total, COMPRESSED),
-        (snap.avail_gb / total, AVAIL),
-    ];
-    let mut x = left + 2;
-    for (frac, color) in segs {
-        let w = ((frac as f64).clamp(0.0, 1.0) * inner_w as f64).round() as i32;
-        if w > 0 {
-            fill_rect(&mut img, x, bar_top + 2, x + w, bar_bottom - 2, color);
+    let data = ICON_BUF.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let need = (ICON_PX as usize) * (ICON_PX as usize) * 4;
+        if guard.len() != need {
+            guard.resize(need, 0);
         }
-        x += w;
-    }
+        guard.fill(0);
+        {
+        let buf: &mut [u8] = guard.as_mut_slice();
 
-    tray_icon::Icon::from_rgba(img.into_raw(), ICON_PX, ICON_PX)
+        // ---- 上半：CPU 迷你趋势框 + 折线 ----
+        let (top, bottom, left, right) = (6, 34, 2, ICON_PX as i32 - 3);
+        rect_frame(buf, left, top, right, bottom, FRAME);
+        polyline(
+            buf,
+            cpu,
+            left + 2,
+            right - 2,
+            top + 2,
+            bottom - 2,
+            CPU_LINE,
+        );
+
+        // ---- 下半：内存横向堆叠条（自左向右 内核/提交/分页池/可用）----
+        let (bar_top, bar_bottom) = (42, 58);
+        rect_frame(buf, left, bar_top, right, bar_bottom, FRAME);
+        let total = snap.mem_total_gb.max(0.001);
+        let inner_w = (right - 2) - (left + 2); // 内宽
+        let segs = [
+            (snap.wired_gb / total, WIRED),
+            (snap.active_gb / total, ACTIVE),
+            (snap.compressed_gb / total, COMPRESSED),
+            (snap.avail_gb / total, AVAIL),
+        ];
+        let mut x = left + 2;
+        for (frac, color) in segs {
+            let w = ((frac as f64).clamp(0.0, 1.0) * inner_w as f64).round() as i32;
+            if w > 0 {
+                fill_rect(buf, x, bar_top + 2, x + w, bar_bottom - 2, color);
+            }
+            x += w;
+        }
+        }
+        guard.clone()
+    });
+
+    tray_icon::Icon::from_rgba(data, ICON_PX, ICON_PX)
         .map_err(|e| eprintln!("[statbar] 托盘图标编码失败: {e}"))
         .ok()
 }
 
-/// 写一个像素（越界忽略）
-fn put(img: &mut RgbaImage, x: i32, y: i32, c: Rgba<u8>) {
-    if x >= 0 && y >= 0 && x < img.width() as i32 && y < img.height() as i32 {
-        img.put_pixel(x as u32, y as u32, c);
+/// 写一个像素（越界忽略）；坐标偏移手算，避免 RgbaImage::put_pixel 的逐像素边界检查
+#[inline]
+fn put(buf: &mut [u8], x: i32, y: i32, c: [u8; 4]) {
+    if x >= 0 && y >= 0 && x < ICON_PX as i32 && y < ICON_PX as i32 {
+        let i = ((y as usize) * (ICON_PX as usize) + x as usize) * 4;
+        buf[i..i + 4].copy_from_slice(&c);
     }
 }
 
-/// 实心矩形（x1/y1 为排他下界）
-fn fill_rect(img: &mut RgbaImage, x0: i32, y0: i32, x1: i32, y1: i32, c: Rgba<u8>) {
+/// 实心矩形（x1/y1 为排他下界）：按行直接写连续像素，避免逐像素边界检查
+fn fill_rect(buf: &mut [u8], x0: i32, y0: i32, x1: i32, y1: i32, c: [u8; 4]) {
+    let x0 = x0.max(0);
+    let x1 = x1.min(ICON_PX as i32);
+    let y0 = y0.max(0);
+    let y1 = y1.min(ICON_PX as i32);
+    let stride = (ICON_PX as usize) * 4;
     for y in y0..y1 {
+        let row = y as usize * stride;
         for x in x0..x1 {
-            put(img, x, y, c);
+            let i = row + x as usize * 4;
+            buf[i..i + 4].copy_from_slice(&c);
         }
     }
 }
 
 /// 矩形描边
-fn rect_frame(img: &mut RgbaImage, x0: i32, y0: i32, x1: i32, y1: i32, c: Rgba<u8>) {
+fn rect_frame(buf: &mut [u8], x0: i32, y0: i32, x1: i32, y1: i32, c: [u8; 4]) {
     for x in x0..x1 {
-        put(img, x, y0, c);
-        put(img, x, y1 - 1, c);
+        put(buf, x, y0, c);
+        put(buf, x, y1 - 1, c);
     }
     for y in y0..y1 {
-        put(img, x0, y, c);
-        put(img, x1 - 1, y, c);
+        put(buf, x0, y, c);
+        put(buf, x1 - 1, y, c);
     }
 }
 
 /// 折线（Bresenham，2px 粗）：数据值 0..100 映射到 [ytop, ybot]
 fn polyline(
-    img: &mut RgbaImage,
+    buf: &mut [u8],
     data: &[f32],
     x0: i32,
     x1: i32,
     ytop: i32,
     ybot: i32,
-    c: Rgba<u8>,
+    c: [u8; 4],
 ) {
     let n = data.len();
     if n < 2 {
@@ -313,15 +390,15 @@ fn polyline(
     let mut prev = (x0 as f64, y_of(data[0]));
     for (i, v) in data.iter().enumerate().skip(1) {
         let cur = (x0 as f64 + span * i as f64 / (n - 1) as f64, y_of(*v));
-        draw_line(img, prev, cur, c);
+        draw_line(buf, prev, cur, c);
         // 2px 视觉厚度：向下补一行
-        draw_line(img, (prev.0, prev.1 + 1.0), (cur.0, cur.1 + 1.0), c);
+        draw_line(buf, (prev.0, prev.1 + 1.0), (cur.0, cur.1 + 1.0), c);
         prev = cur;
     }
 }
 
 /// Bresenham 直线
-fn draw_line(img: &mut RgbaImage, a: (f64, f64), b: (f64, f64), c: Rgba<u8>) {
+fn draw_line(buf: &mut [u8], a: (f64, f64), b: (f64, f64), c: [u8; 4]) {
     let (mut x0, mut y0) = (a.0.round() as i32, a.1.round() as i32);
     let (x1, y1) = (b.0.round() as i32, b.1.round() as i32);
     let dx = (x1 - x0).abs();
@@ -330,7 +407,7 @@ fn draw_line(img: &mut RgbaImage, a: (f64, f64), b: (f64, f64), c: Rgba<u8>) {
     let sy = if y0 < y1 { 1 } else { -1 };
     let mut err = dx + dy;
     loop {
-        put(img, x0, y0, c);
+        put(buf, x0, y0, c);
         if x0 == x1 && y0 == y1 {
             break;
         }
