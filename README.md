@@ -7,22 +7,34 @@
 
 桌面常驻系统监视器：macOS 菜单栏 / Windows 托盘常驻显示 CPU / 内存 / 网速，点击弹出面板查看实时数据与明细。
 
+当前版本：**0.6.0**。
+
 ## 功能
 
-- **状态栏 / 托盘**：常驻组合图标，实时显示 CPU 趋势与内存占用（Windows 上网速在 tooltip）
-- **面板**：CPU、内存、网络、磁盘卡片，点击进入详情视图（大图趋势、内存分类、进程与网卡明细）
-- **温度（仅 macOS）**：CPU 与磁盘详情页显示芯片 die 温度 / 内置 SSD 的 NAND 温度（Apple Silicon 无内存温度传感器）
-- **测速（仅 macOS）**：总网速（半圆仪表盘实时显示测试中的速率，下行 / 上行 / 延迟 / 响应性）与多站点对比（GitHub、npm、镜像、crates.io 的首字节延迟与下载速度）
+- **状态栏 / 托盘**：常驻组合图标，显示项可配置（CPU 趋势 / 内存条 / 网速 / 磁盘 IO，至少保留一项；Windows 上网速在 tooltip）
+- **面板**：CPU、内存、网络、磁盘四张资源卡，点击进入详情视图（大图趋势、峰值标注、明细列表）
+- **趋势与历史**：趋势图带峰值标注；历史窗口可选 2 / 10 / 30 分钟，切换视图不丢历史
+- **CPU 详情**：用户态 / 系统态拆分、每核利用率条带、热压力等级（仅 macOS）、芯片 die 温度（仅 macOS）
+- **内存详情**：内存压力等级（macOS 内核压力 / Windows 提交余量）、交换空间（仅 macOS）、四段分类堆叠条
+- **网络详情**：实时收发速率、应用网络占用（仅 macOS，nettop）/ 每网卡速率（Windows）、累计流量与每网卡明细、站点测速入口（仅 macOS 调起测速视图）
+- **磁盘详情**：读写速率蝶形图与峰值、磁盘卷容量、内置 SSD 的 NAND 温度（仅 macOS）、每进程磁盘 IO
+- **进程明细**：按名称 / PID 搜索，按主指标 / 名称 / PID / 启动时长排序，关注置顶（关键词持久化），二次确认结束进程（先温和退出，未退出再询问强制结束；自身与系统关键进程禁止结束，不做批量结束）
+- **阈值告警**：CPU 持续 ≥ 90% 超过 2 分钟、内存压力严重、磁盘剩余 < 10% 时发系统通知（macOS 通知 / Windows 托盘气泡），带去重与静默期；设置页可开关，阈值可在配置中调整
+- **开机自启**：设置页开关（macOS LaunchAgent / Windows 当前用户启动项），也可用 `--autostart [on|off]` 查询或设置
+- **温度（仅 macOS）**：CPU 与磁盘详情页显示芯片 die 温度 / 内置 SSD 的 NAND 温度与温度趋势（Apple Silicon 无内存温度传感器）
+- **测速（仅 macOS）**：总网速（半圆仪表盘实时显示测试中的速率，下行 / 上行 / 延迟 / 响应性）与多站点对比（GitHub、npm、镜像、crates.io 的首字节延迟与下载速度）；Windows 提供站点测速
 - **后台测速（仅 macOS）**：测速不随面板收起而中断，只有点「停止」才中止；重开面板会回到正在跑的测试
-- **速率单位（仅 macOS）**：字节每秒（MB/s）与比特每秒（Mbps）随时切换，测速前后都生效，选择会记住
-- **设置**：主题跟随系统 / 亮色 / 暗色，语言跟随系统 / 中文 / English，面板底色与透明度可调，设置持久化
-- **低占用**：主视图不枚举进程；进程与网卡明细仅在详情视图打开时采样
+- **速率单位**：字节每秒（MB/s）与比特每秒（Mbps）随时切换，测速前后都生效，选择会记住
+- **按需诊断**：监听端口（仅面板/详情打开时按需读取）、磁盘占用扫描（用户显式触发、可取消）、电池信息、系统信息与诊断复制（一键复制版本/平台/采样栈信息）
+- **应用聚合**：进程明细按应用合并同类进程（如浏览器辅助进程、Docker 相关进程），不额外采样
+- **设置**：主题跟随系统 / 亮色 / 暗色，语言跟随系统 / 中文 / English，面板底色与透明度可调，状态栏显示项、趋势窗口、告警开关、开机自启，设置持久化
+- **低占用**：主视图不枚举进程；进程与网卡明细仅在详情视图打开时采样；端口查询、磁盘占用扫描等重操作按需触发，面板收起即释放
 
 ## 技术路线
 
 UI 层用 GPUI（经 gpui-kit）渲染，跨平台复用；常驻图标与系统采样按平台分流：
-macOS 走 objc2 / AppKit 状态栏 + host_statistics64 / IOKit / nettop，
-Windows 走 tray-icon 托盘 + GetSystemTimes / GetPerformanceInfo / PDH / IO_COUNTERS。
+macOS 走 objc2 / AppKit 状态栏 + host_statistics64 / IOKit / proc_pid_rusage / nettop，
+Windows 走 tray-icon 托盘 + GetSystemTimes / GetPerformanceInfo / NtQuerySystemInformation（IO_COUNTERS 全盘与每核）/ GetProcessIoCounters。
 两条路径在同一进程中运行：GPUI 接管主循环，常驻图标在其 run 回调中创建，
 点击事件经 async-channel 桥接到 GPUI，空闲时零轮询。
 
@@ -35,11 +47,11 @@ Windows 走 tray-icon 托盘 + GetSystemTimes / GetPerformanceInfo / PDH / IO_CO
 
 ## 安装
 
-**macOS**：从 [Releases](https://github.com/nova-fable/stat-bar/releases) 下载最新的 `StatBar-vX.Y.Z-macos-arm64.dmg`，打开后将 StatBar 拖入 Applications。
+**macOS**：从 [Releases](https://github.com/nova-fable/stat-bar/releases) 下载最新的 `StatBar-vX.Y.Z-macos-arm64.dmg`（当前为 `v0.6.0`），打开后将 StatBar 拖入 Applications。
 
 当前版本仅做 ad-hoc 签名、未经 Apple 公证，首次打开时 macOS 会提示无法验证开发者。可以在 Finder 中右键 StatBar 选择「打开」；若仍被拦截，前往「系统设置 → 隐私与安全性」，点击「仍要打开」。
 
-**Windows**：暂无安装包，自行构建（见下）。
+**Windows**：暂无预编译安装包，可自行构建；安装器脚本在 `scripts/windows/statbar.iss`（Inno Setup 6，默认版本 0.6.0），产物为 `target\installer\StatBar-0.6.0-setup.exe`。
 
 ## 环境要求
 
@@ -75,39 +87,54 @@ scripts/bundle.sh                        # 生成 target/bundle/StatBar.app
 scripts/make-dmg.sh StatBar.dmg          # 生成拖拽安装的 DMG
 ```
 
-调试参数（启动即进入指定视图，便于开发时直接测试）：
+Windows 安装器（在 Windows 上，先构建 `.exe`）：
+
+```bat
+cargo build --release --locked
+ISCC.exe /DMyAppVersion=0.6.0 scripts\windows\statbar.iss
+```
+
+调试参数（启动即进入指定视图 / 无界面导出 / 设置开机自启，便于开发与脚本化验证）：
 
 | 参数 | 作用 |
 |---|---|
 | `--open-panel` | 启动即打开面板 |
 | `--open-cpu` | 启动即进入 CPU 详情 |
+| `--open-mem` | 启动即进入内存详情 |
 | `--open-net` | 启动即进入网络详情 |
 | `--open-disk` | 启动即进入磁盘详情 |
-| `--open-speed` | 启动即进入测速 |
+| `--open-speed` | 启动即进入测速（测速能力仅 macOS） |
 | `--open-settings` | 启动即进入设置 |
+| `--dump-json [--ticks N]` | 无界面采样 N 轮（默认 2）后输出 JSON 并退出 |
+| `--autostart [on\|off]` | 查询或设置当前用户开机自启后退出 |
 
 ## 项目结构
 
 ```text
 src/
-├── main.rs              入口装配（应用、主题、语言、平台图标、点击桥接、调试参数）
-├── platform.rs          平台小门面：系统版本串 / 打开链接 / 原生栈文案
+├── main.rs              入口装配（应用、主题、语言、平台图标、点击桥接、调试参数、无界面 CLI）
+├── platform.rs          平台小门面：系统版本串 / 打开链接 / 原生栈文案 / 刷新常驻图标
 ├── app.rs               面板窗口生命周期：打开 / 定位 / 按视图联动高度 / 失焦收起
 ├── status_item.rs       【仅 macOS】菜单栏状态项：组合图标（CoreGraphics + CoreText）、点击桥接、采样定时器
 ├── tray.rs              【仅 Windows】托盘：图标软件渲染、点击与菜单桥接
+├── alert.rs             阈值告警状态机（持续 / 去重 / 静默期）与系统通知派发
+├── autostart.rs         开机自启（macOS LaunchAgent / Windows HKCU Run）
+├── process_ctl.rs       结束进程后端（安全边界判定、温和退出与强制结束）
 ├── sampler.rs           采样编排与数据模型（快照 / 历史 / 明细发布）
-├── sampler/mac_metrics.rs   【仅 macOS】host_statistics64 / IOKit / proc_pid_rusage / nettop
-├── sampler/win_metrics.rs   【仅 Windows】GetSystemTimes / GetPerformanceInfo / PDH / IO_COUNTERS
+├── sampler/mac_metrics.rs   【仅 macOS】host_statistics64 / host_processor_info / IOKit / proc_pid_rusage / nettop / sysctl
+├── sampler/win_metrics.rs   【仅 Windows】GetSystemTimes / GetPerformanceInfo / NtQuerySystemInformation（IO_COUNTERS、每核）/ GetProcessIoCounters
 ├── nettest.rs           【仅 macOS】网速测试（系统测速 + 多站点 curl 测速 + 实时速率采样）
+├── nettest_stub.rs      【非 macOS】测速同名空实现桩
 ├── thermal.rs           【仅 macOS】温度读取（HID 温度传感器，仅 CPU / 磁盘详情页采样）
+├── thermal_stub.rs      【非 macOS】温度同名空实现桩
 ├── i18n.rs              界面国际化：中文 / 英文，默认跟随系统语言
 ├── prefs.rs             设置持久化（macOS NSUserDefaults / Windows %APPDATA% 键值文件）
 ├── fmt.rs               数值格式化与速率单位换算
 ├── icons.rs             进程应用图标提取（用于进程明细）
-└── ui/                  面板视图：主页、资源详情、测速、设置与主题三态（跨平台复用）
+└── ui/                  面板视图：主页、资源详情、进程明细交互、测速、设置与主题三态（跨平台复用）
 ```
 
-`scripts/` 为打包脚本（`bundle.sh` 生成 `.app`，`make-dmg.sh` 生成 DMG），`assets/` 存放应用图标与 DMG 背景图。
+`scripts/` 为打包脚本（`bundle.sh` 生成 `.app`，`make-dmg.sh` 生成 DMG，`windows/statbar.iss` 为 Windows 安装器脚本），`assets/` 存放应用图标与 DMG 背景图。
 
 ## 贡献
 
@@ -115,8 +142,8 @@ src/
 
 ## 路线图
 
-- 打包 `.app`（LSUIElement）、SMAppService 开机自启、签名与公证分发
-- Windows 打包（exe / 安装器）与开机自启
+- 签名与公证分发、`SMAppService` 迁移评估
+- Windows 预编译安装包发布（当前提供 Inno Setup 脚本自行打包）
 - 打磨：鼠标按下即开、状态栏迷你图增强
 
 ## 许可证

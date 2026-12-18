@@ -15,11 +15,16 @@ jobs:
       - name: 检出代码
         uses: actions/checkout@v7
 
-      - name: 校验标签与 Cargo.toml 版本一致
+      - name: 校验标签与 Cargo.toml / Windows 安装器版本一致
         run: |
           VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
           if [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
             echo "标签 $GITHUB_REF_NAME 与 Cargo.toml 版本 v$VERSION 不一致" >&2
+            exit 1
+          fi
+          ISS_VERSION=$(sed -n 's/^[[:space:]]*#define MyAppVersion "\(.*\)"/\1/p' scripts/windows/statbar.iss | head -n 1)
+          if [ "$VERSION" != "$ISS_VERSION" ]; then
+            echo "Cargo.toml 版本 $VERSION 与 scripts/windows/statbar.iss 默认版本 $ISS_VERSION 不一致" >&2
             exit 1
           fi
 

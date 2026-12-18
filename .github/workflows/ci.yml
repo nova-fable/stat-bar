@@ -22,6 +22,8 @@ jobs:
 
       - name: 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: 缓存 Cargo 依赖与构建产物
         uses: actions/cache@v6
@@ -35,6 +37,19 @@ jobs:
       - name: 安装 Metal Toolchain
         run: xcodebuild -downloadComponent MetalToolchain
 
+      # 现有源码尚未全部经 rustfmt 格式化，先只提示不阻断；格式化后可去掉 continue-on-error
+      - name: 检查代码格式
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+
+      - name: Clippy 静态检查（不把警告当失败）
+        run: cargo clippy --all-targets --locked
+
+      # 温度传感器测试依赖真实 Apple Silicon 硬件（CI 机器可能读不到），先跳过；
+      # 数据层已将其标 #[ignore]，这里保留过滤以免在虚拟化环境误报
+      - name: 运行单元测试
+        run: cargo test --locked -- --skip thermal::tests
+
       - name: 构建 StatBar.app
         run: scripts/bundle.sh
 
@@ -47,6 +62,8 @@ jobs:
 
       - name: 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: 缓存 Cargo 依赖与构建产物
         uses: actions/cache@v6
@@ -57,5 +74,17 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
 
+      # 现有源码尚未全部经 rustfmt 格式化，先只提示不阻断；格式化后可去掉 continue-on-error
+      - name: 检查代码格式
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+
+      - name: Clippy 静态检查（不把警告当失败）
+        run: cargo clippy --all-targets --locked
+
+      # 单测均为纯逻辑（macOS 专有的测速/温度测试由 cfg 排除，不编造数据）
+      - name: 运行单元测试
+        run: cargo test --locked
+
       - name: 构建可执行文件
-        run: cargo build --release
+        run: cargo build --release --locked
