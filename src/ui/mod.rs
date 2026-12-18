@@ -9,11 +9,13 @@ mod speedtest;
 use std::time::Duration;
 
 use gpui_kit::{
-    App, AppContext, Context, Entity, FocusHandle, FontWeight, Hsla, InteractiveElement,
+    App, AppContext, Context, Div, Entity, FocusHandle, FontWeight, Hsla, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, PathBuilder, Pixels, Point, Render, SharedString,
     Styled, Subscription, Window, canvas, div, point, px, rgb,
 };
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 
 use gpui_kit::component::Icon;
@@ -111,12 +113,19 @@ static PANEL_SKIN: std::sync::Mutex<PanelSkin> = std::sync::Mutex::new(PanelSkin
     alpha: 0.82,
 });
 
+/// 暗 / 亮两组底色各记一个槽（[暗色组, 亮色组]）：切换主题只切槽，不丢失各组上次选择。
+/// 持久化目前只有单槽（prefs::save_skin），两槽落盘需 prefs 新增键（见交付报告）。
+static SKIN_SLOTS: std::sync::Mutex<[[f32; 3]; 2]> =
+    std::sync::Mutex::new([SKIN_PRESETS[0], SKIN_PRESETS[SKIN_DARK_END]]);
+
 pub(crate) fn panel_skin() -> PanelSkin {
     *PANEL_SKIN.lock().unwrap()
 }
 
 pub(crate) fn set_panel_base(base: [f32; 3]) {
     let snapshot = {
+        let mut slots = SKIN_SLOTS.lock().unwrap();
+        slots[skin_slot_index(&base)] = base;
         let mut skin = PANEL_SKIN.lock().unwrap();
         skin.base = base;
         *skin
@@ -138,13 +147,22 @@ fn skin_is_light(base: &[f32; 3]) -> bool {
     0.2126 * base[0] + 0.7152 * base[1] + 0.0722 * base[2] > 0.5
 }
 
-/// 底色与主题极性对齐：主题亮暗切换后，底色若属于另一组则切到该组默认色
-/// （避免亮色主题配深色底色导致边缘文字不可读）
+/// 底色所属记忆槽：0 = 暗色组，1 = 亮色组
+fn skin_slot_index(base: &[f32; 3]) -> usize {
+    usize::from(skin_is_light(base))
+}
+
+/// 底色与主题极性对齐：主题亮暗切换后，底色若属于另一组则切到该组上次记住的底色
+/// （从未选过时用该组默认色；避免亮色主题配深色底色导致边缘文字不可读）
 fn reconcile_skin(cx: &App) {
     let want_light = !cx.theme().mode.is_dark();
     let skin = panel_skin();
     if skin_is_light(&skin.base) != want_light {
-        set_panel_base(SKIN_PRESETS[if want_light { SKIN_DARK_END } else { 0 }]);
+        let slot = usize::from(want_light);
+        let remembered = SKIN_SLOTS.lock().unwrap()[slot];
+        // 只切内存中的当前底色，不立即覆盖持久化槽（两槽持久化待 prefs 扩展）
+        let mut skin = PANEL_SKIN.lock().unwrap();
+        skin.base = remembered;
     }
 }
 
@@ -207,6 +225,7 @@ pub(crate) fn init_theme(cx: &mut App) {
         *THEME_CHOICE.lock().unwrap() = choice;
     }
     if let Some(skin) = crate::prefs::load_skin() {
+        SKIN_SLOTS.lock().unwrap()[skin_slot_index(&skin.base)] = skin.base;
         *PANEL_SKIN.lock().unwrap() = skin;
     }
     apply_theme(theme_choice(), None, cx);
@@ -268,6 +287,7 @@ impl PanelView {
         let _activation_sub =
             cx.observe_window_activation(window, |_, window, _| app::dismiss_on_deactivate(window));
         // 每 2s 通知重绘；测速进行中加快到 0.5s（倒计时 / 进度即时刷新）。
+        // 设置视图没有实时数据，不参与周期重绘（完全靠交互事件触发）；
         // 窗口关闭（update 失败）时退出循环
         cx.spawn(async move |this, cx| {
             loop {
@@ -278,7 +298,12 @@ impl PanelView {
                 cx.background_executor()
                     .timer(Duration::from_secs_f64(secs))
                     .await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                let alive = this.update(cx, |v, cx| {
+                    if v.view != View::Settings {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
                     break;
                 }
             }
@@ -327,6 +352,10 @@ impl PanelView {
     /// 切换视图：同步采样的明细资源与窗口高度。
     /// 测速不随视图切换中止——后台跑完即可，只有界面上的「停止」才中止（见 `nettest`）。
     pub(crate) fn apply_view(&mut self, view: View) {
+        if self.view != view {
+            // 切换视图 / 资源：清空选中与结束流程（搜索文本与排序偏好保留）
+            self.procs.reset_interaction();
+        }
         self.view = view;
         bind_view_resources(view);
     }
@@ -350,12 +379,22 @@ impl Render for PanelView {
         let mut panel_bg: Hsla = rgb(packed).into();
         panel_bg.a = skin.alpha;
 
+        // 搜索框占位符随资源（Windows 网络详情为网卡列表）与当前语言同步
+        if let View::Detail(r) = self.view {
+            let placeholder = procs::search_placeholder(r);
+            self.procs.sync_placeholder(placeholder, window, cx);
+        }
+
         let root = div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
-                    if this.view == View::Home {
-                        window.remove_window();
+                    // 结束进程流程进行中时 Esc 先取消流程，不直接退回主页
+                    if this.procs.cancel_kill() {
+                        cx.notify();
+                    } else if this.view == View::Home {
+                        // 主页 Esc = 关闭面板（统一关闭入口，清理句柄 / 视图 / 后台资源）
+                        app::close_panel(cx);
                     } else {
                         // 子视图先返回主页
                         this.apply_view(View::Home);
@@ -366,8 +405,6 @@ impl Render for PanelView {
             }))
             .flex()
             .flex_col()
-            .gap_3()
-            .p_4()
             .w(px(app::PANEL_W))
             .h(px(self.view_h()))
             .bg(panel_bg)
@@ -376,21 +413,73 @@ impl Render for PanelView {
             .text_color(theme.foreground)
             .text_size(px(13.));
 
-        match self.view {
-            View::Home => root.child(home::render(cx, &theme, &sampler::snapshot())),
-            View::Settings => root.child(settings::render(cx, &theme, &self.slider_state)),
-            View::Detail(r) => root.child(detail::render(cx, &theme, r, &sampler::snapshot(), &self.procs)),
-            View::SpeedTest => root.child(speedtest::render(cx, &theme)),
-        }
+        let content = match self.view {
+            View::Home => home::render(cx, &theme, &sampler::snapshot()),
+            View::Settings => settings::render(cx, &theme, &self.slider_state),
+            View::Detail(r) => {
+                detail::render(cx, &theme, r, &sampler::snapshot(), &mut self.procs)
+            }
+            View::SpeedTest => speedtest::render(cx, &theme),
+        };
+        // 内容区纵向滚动（gpui-kit ScrollableElement：滚动条 / 惯性滚动 / 主题外观走库实现）：
+        // view_h 仍是窗口基础高度，小屏或英文长文案放不下的部分可滚动访问，不再裁切丢失。
+        let body = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .child(content)
+            .overflow_y_scrollbar()
+            .id("panel-scroll");
+        root.child(body)
     }
 }
 
 // ---------- 共享部件 ----------
 
-/// 卡片外壳：圆角 + 描边 + 主题底色
-/// 分区标题
-/// 键值行：左标签右数值
-/// 图例行：色点 + 标签 + 右对齐数值
+/// 卡片外壳：圆角 + 描边 + 主题底色 × 面板透明度（home / detail / speedtest 共用）。
+///
+/// 不使用 gpui-kit `GroupBox`：其内置底色直接取 `theme.group_box`，不乘面板透明度，
+/// 会在半透明面板上露出一块不透明卡片；这里保留共享外壳统一各视图。
+pub(crate) fn card_shell(theme: &Theme) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .bg(card_bg(theme))
+        .border_1()
+        .border_color(theme.border)
+        .rounded(px(12.))
+}
+
+/// 图标按钮（gpui-kit Button：ghost + compact + icon）：统一点击热区、悬停与焦点反馈、
+/// tooltip 与无障碍名称
+pub(crate) fn icon_button(
+    id: &'static str,
+    icon: IconName,
+    tip: &'static str,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> Button {
+    Button::new(id)
+        .ghost()
+        .compact()
+        .icon(icon)
+        .tooltip(tip)
+        .accessibility_label(tip)
+        .on_click(on_click)
+}
+
+/// 返回按钮（子视图头部统一入口）
+pub(crate) fn back_button(
+    tip: &'static str,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> Button {
+    icon_button("back-btn", IconName::ChevronLeft, tip, on_click)
+}
+
+/// 图例行：色点 + 标签 + 右对齐数值（两端文本可截断，避免英文长文案撑破卡片）
 pub(crate) fn legend_row(
     theme: &Theme,
     color: Hsla,
@@ -400,22 +489,43 @@ pub(crate) fn legend_row(
     div()
         .flex()
         .justify_between()
+        .items_center()
+        .gap_2()
+        .w_full()
         .child(
             div()
                 .flex()
+                .flex_1()
+                .min_w_0()
                 .gap_1()
                 .items_center()
-                .child(div().w(px(7.)).h(px(7.)).rounded(px(3.5)).bg(color))
-                .child(div().text_color(theme.muted_foreground).child(label)),
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .w(px(7.))
+                        .h(px(7.))
+                        .rounded(px(3.5))
+                        .bg(color),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(theme.muted_foreground)
+                        .child(label),
+                ),
         )
         .child(
             div()
+                .min_w_0()
+                .truncate()
+                .text_right()
                 .text_color(theme.foreground)
                 .child(SharedString::from(value)),
         )
 }
 
-/// 网络行：彩色图标 + 标签 + 右对齐数值
+/// 网络行：彩色图标 + 标签 + 右对齐数值（两端文本可截断）
 pub(crate) fn net_row(
     theme: &Theme,
     icon: IconName,
@@ -426,19 +536,47 @@ pub(crate) fn net_row(
     div()
         .flex()
         .justify_between()
+        .items_center()
+        .gap_2()
+        .w_full()
         .child(
             div()
                 .flex()
+                .flex_1()
+                .min_w_0()
                 .gap_1()
                 .items_center()
-                .child(Icon::new(icon).size(px(13.)).text_color(color))
-                .child(div().text_color(theme.muted_foreground).child(label)),
+                .child(
+                    Icon::new(icon)
+                        .size(px(13.))
+                        .flex_shrink_0()
+                        .text_color(color),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(theme.muted_foreground)
+                        .child(label),
+                ),
         )
         .child(
             div()
+                .min_w_0()
+                .truncate()
+                .text_right()
                 .text_color(theme.foreground)
                 .child(SharedString::from(value)),
         )
+}
+
+/// 「N 秒前 / N 分钟前」统一时间语义（趋势图悬停提示与峰值标注共用同一模板）
+pub(crate) fn ago_secs_text(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs} {}", tr("秒前", "s ago"))
+    } else {
+        format!("{} {}", secs / 60, tr("分钟前", "min ago"))
+    }
 }
 
 /// 趋势图：浅色填充 + 原色描边（与 CPU 堆叠色带同风格），统一悬停格式（几秒前 / 一位小数）
@@ -455,7 +593,7 @@ pub(crate) fn trend_chart(
             .fill(lighten(color, 0.6))
             .stroke(color)
             .name(label)
-            .tooltip_title(|p| SharedString::from(format!("{}s {}", p.0, tr("前", "ago"))))
+            .tooltip_title(|p| SharedString::from(ago_secs_text(p.0 as u64)))
             .tooltip_value(|_, _, v| SharedString::from(format!("{:.1}%", v)))
             .y_domain(0.0, 100.0)
             .x_axis(false)
@@ -473,24 +611,14 @@ pub(crate) fn big_value(theme: &Theme, value: String) -> impl IntoElement {
         .child(SharedString::from(value))
 }
 
-/// 由历史数据构造趋势图数据点（x = 几秒前，供悬停提示显示时间语义）
-pub(crate) fn chart_series(
-    hist: &Hist,
-) -> (
-    Vec<(usize, f32)>,
-    Vec<(usize, f32)>,
-    Vec<(usize, f32)>,
-) {
-    (
-        series_points(&hist.cpu_user),
-        series_points(&hist.cpu_sys),
-        series_points(&hist.mem),
-    )
+/// 内存趋势数据点（只构造当前资源需要的序列，不再每次构造整组三条）
+pub(crate) fn mem_points(hist: &Hist) -> Vec<(usize, f32)> {
+    series_points(&hist.mem)
 }
 
-/// 磁盘读 / 写趋势数据点
-pub(crate) fn disk_series(hist: &Hist) -> (Vec<(usize, f32)>, Vec<(usize, f32)>) {
-    (series_points(&hist.disk_read), series_points(&hist.disk_write))
+/// 磁盘读 / 写速率序列（蝶形图不需要时间轴 x，直接取数值避免二次拷贝）
+pub(crate) fn disk_values(hist: &Hist) -> (Vec<f32>, Vec<f32>) {
+    (values_only(&hist.disk_read), values_only(&hist.disk_write))
 }
 
 /// 历史队列 → 等距数据点（x = 几秒前）
@@ -502,12 +630,32 @@ fn series_points(q: &std::collections::VecDeque<f32>) -> Vec<(usize, f32)> {
         .collect()
 }
 
-/// CPU 双折线悬停数据点：几秒前 + 用户态/系统态占比
+fn values_only(q: &std::collections::VecDeque<f32>) -> Vec<f32> {
+    q.iter().copied().collect()
+}
+
+/// CPU 堆叠趋势图数据点：几秒前 + 用户态/系统态占比
 #[derive(Clone, Copy)]
-struct CpuPoint {
-    ago: usize,
-    user: f32,
-    sys: f32,
+pub(crate) struct CpuPoint {
+    pub ago: usize,
+    pub user: f32,
+    pub sys: f32,
+}
+
+/// 由历史直接构造 CPU 数据点（只取 cpu_user / cpu_sys，一次构造到位不再二次拷贝）
+pub(crate) fn cpu_points(hist: &Hist) -> Vec<CpuPoint> {
+    let len = hist.cpu_user.len().min(hist.cpu_sys.len());
+    let ago = |i: usize| ((len - 1 - i) as f64 * sampler::TICK_SECS) as usize;
+    hist.cpu_user
+        .iter()
+        .zip(hist.cpu_sys.iter())
+        .enumerate()
+        .map(|(i, (user, sys))| CpuPoint {
+            ago: ago(i),
+            user: *user,
+            sys: *sys,
+        })
+        .collect()
 }
 
 /// 数据色向白色靠拢（保持不透明）：面积填充用浅色、描边保持原色。
@@ -523,20 +671,7 @@ fn lighten(c: Hsla, amount: f32) -> Hsla {
 /// 两条带永远不重叠。AreaChart 多序列按添加顺序绘制（各自从 0 叠画）：
 /// 先画「用户+系统」总占用带（蓝），再画「系统」带（红）覆盖其底部 0..sys 区间，
 /// 即得到红底蓝顶的堆叠；色带为浅色填充、描边保持原色；悬停按序列分两行显示。
-pub(crate) fn cpu_trend_chart(
-    user: Vec<(usize, f32)>,
-    sys: Vec<(usize, f32)>,
-    height: f32,
-) -> impl IntoElement {
-    let points: Vec<CpuPoint> = user
-        .iter()
-        .zip(sys.iter())
-        .map(|((ago, user), (_, sys))| CpuPoint {
-            ago: *ago,
-            user: *user,
-            sys: *sys,
-        })
-        .collect();
+pub(crate) fn cpu_trend_chart(points: Vec<CpuPoint>, height: f32) -> impl IntoElement {
     // 品牌数据色：用户态蓝 / 系统态红（描边原色，填充向白变浅 60%）
     let user_color: Hsla = rgb(0x0a84ff).into();
     let sys_color: Hsla = rgb(0xff453a).into();
@@ -557,7 +692,7 @@ pub(crate) fn cpu_trend_chart(
             .stroke(sys_color)
             .name(tr("系统", "System"))
             .linear()
-            .tooltip_title(|p| SharedString::from(format!("{}s {}", p.ago, tr("前", "ago"))))
+            .tooltip_title(|p| SharedString::from(ago_secs_text(p.ago as u64)))
             .tooltip_value(|p, ix, _| {
                 SharedString::from(if ix == 0 {
                     format!("{} {:.1}%", tr("用户", "User"), p.user)
@@ -575,13 +710,9 @@ pub(crate) fn cpu_trend_chart(
 /// 纵向按窗口内峰值速率自动缩放（速率无固定上限，与活动监视器口径一致）。
 /// 图表组件的面积图基线固定在图底、div 无垂直翻转，画不出中线镜像——用 canvas 手绘，
 /// 浅填充 + 深描边，与 CPU 堆叠色带同风格。
-pub(crate) fn disk_io_chart(
-    read: Vec<(usize, f32)>,
-    write: Vec<(usize, f32)>,
-    height: f32,
-) -> impl IntoElement {
-    let reads: Vec<f32> = read.into_iter().map(|(_, v)| v).collect();
-    let writes: Vec<f32> = write.into_iter().map(|(_, v)| v).collect();
+pub(crate) fn disk_io_chart(read: Vec<f32>, write: Vec<f32>, height: f32) -> impl IntoElement {
+    let reads = read;
+    let writes = write;
     let read_color: Hsla = rgb(0xbf5af2).into();
     let write_color: Hsla = rgb(0xff375f).into();
     let read_fill = lighten(read_color, 0.6);
