@@ -21,7 +21,7 @@ use win_metrics as metrics;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -70,6 +70,9 @@ pub struct Snapshot {
     pub avail_gb: f64,
     pub rx: f64,
     pub tx: f64,
+    /// 本次运行累计接收 / 发送字节（启动为 0，按采样计数增量累加）
+    pub rx_total: u64,
+    pub tx_total: u64,
     /// 磁盘读 / 写速率（B/s，整盘汇总）
     pub disk_read: f64,
     pub disk_write: f64,
@@ -80,8 +83,21 @@ pub struct Snapshot {
     pub mem_pressure: Option<MemPressure>,
     /// 热压力等级（仅 macOS 有 NSProcessInfo.thermalState；其他平台为 None）
     pub thermal: Option<ThermalState>,
+    /// 电池 / 电源状态；无电池（台式机）或读不到为 None
+    pub power: Option<PowerStatus>,
     /// 是否已完成过至少一轮完整采样（首个 tick 完成前为 false，初始快照为 false）
     pub sampled: bool,
+}
+
+/// 电池 / 电源状态（无电池设备为 None，绝不显示 0%）
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PowerStatus {
+    /// 电量百分比 0..=100；读不到为 None（不编造 0）
+    pub percent: Option<f32>,
+    /// 是否正在充电
+    pub charging: bool,
+    /// 是否接外部电源（AC）
+    pub on_ac: bool,
 }
 
 /// 内存压力等级（macOS 取内核 kern.memorystatus_vm_pressure_level；Windows 由提交余量判定）
@@ -115,12 +131,15 @@ static SNAPSHOT: Mutex<Snapshot> = Mutex::new(Snapshot {
     avail_gb: 0.0,
     rx: 0.0,
     tx: 0.0,
+    rx_total: 0,
+    tx_total: 0,
     disk_read: 0.0,
     disk_write: 0.0,
     swap_used_gb: None,
     swap_total_gb: None,
     mem_pressure: None,
     thermal: None,
+    power: None,
     sampled: false,
 });
 
@@ -355,8 +374,17 @@ pub fn dump_json(snap: &Snapshot, h: &Hist, cores: &[f32], volumes: &[Volume]) -
             format!("\"{}\"", format!("{v:?}").to_lowercase())
         })
     }
+    let power = match snap.power {
+        None => "null".to_string(),
+        Some(p) => format!(
+            "{{\"percent\":{},\"charging\":{},\"on_ac\":{}}}",
+            opt(p.percent.map(|v| v as f64)),
+            p.charging,
+            p.on_ac
+        ),
+    };
     let snapshot = format!(
-        "{{\"cpu\":{},\"cpu_user\":{},\"cpu_sys\":{},\"mem_pct\":{},\"mem_used_gb\":{},\"mem_total_gb\":{},\"wired_gb\":{},\"active_gb\":{},\"compressed_gb\":{},\"avail_gb\":{},\"rx\":{},\"tx\":{},\"disk_read\":{},\"disk_write\":{},\"swap_used_gb\":{},\"swap_total_gb\":{},\"mem_pressure\":{},\"thermal\":{},\"sampled\":{}}}",
+        "{{\"cpu\":{},\"cpu_user\":{},\"cpu_sys\":{},\"mem_pct\":{},\"mem_used_gb\":{},\"mem_total_gb\":{},\"wired_gb\":{},\"active_gb\":{},\"compressed_gb\":{},\"avail_gb\":{},\"rx\":{},\"tx\":{},\"rx_total\":{},\"tx_total\":{},\"power\":{},\"disk_read\":{},\"disk_write\":{},\"swap_used_gb\":{},\"swap_total_gb\":{},\"mem_pressure\":{},\"thermal\":{},\"sampled\":{}}}",
         num(snap.cpu as f64),
         num(snap.cpu_user as f64),
         num(snap.cpu_sys as f64),
@@ -369,6 +397,9 @@ pub fn dump_json(snap: &Snapshot, h: &Hist, cores: &[f32], volumes: &[Volume]) -
         num(snap.avail_gb),
         num(snap.rx),
         num(snap.tx),
+        snap.rx_total,
+        snap.tx_total,
+        power,
         num(snap.disk_read),
         num(snap.disk_write),
         opt(snap.swap_used_gb),
@@ -507,6 +538,62 @@ static VOLUMES: Mutex<Vec<Volume>> = Mutex::new(Vec::new());
 /// 当前缓存的磁盘卷容量（磁盘详情页读取）
 pub fn volume_list() -> Vec<Volume> {
     VOLUMES.lock().unwrap().clone()
+}
+
+/// 每网卡实时速率（仅网络详情打开期间发布，离开网络视图 / ACTIVE 变化时清空）
+#[derive(Clone, Debug, PartialEq)]
+pub struct NetAdapterRow {
+    /// 接口名（如 en0 / utun3 / 以太网）
+    pub name: String,
+    /// 接收速率（B/s）
+    pub rx: f64,
+    /// 发送速率（B/s）
+    pub tx: f64,
+}
+
+static NET_ADAPTERS: Mutex<Vec<NetAdapterRow>> = Mutex::new(Vec::new());
+
+/// 当前每网卡速率列表（按 rx + tx 降序；非网络详情视图期间为空）
+#[allow(dead_code)] // 跨 worker 接口，UI 下一波接入
+pub fn net_adapters() -> Vec<NetAdapterRow> {
+    NET_ADAPTERS.lock().unwrap().clone()
+}
+
+/// 累计流量增量（饱和加法，纯函数便于单测）
+pub(crate) fn accumulate_total(prev: u64, delta: u64) -> u64 {
+    prev.saturating_add(delta)
+}
+
+/// 由上一轮 / 本轮累计计数差分出每网卡速率（B/s，纯函数便于单测）；
+/// 上一轮没有基线的接口本轮跳过（避免把累计值误当增量）。
+pub(crate) fn adapter_rates(
+    prev: &HashMap<String, (u64, u64)>,
+    cur: &[(String, u64, u64)],
+    dt: f64,
+) -> Vec<NetAdapterRow> {
+    let dt = if dt.is_finite() && dt > 0.0 {
+        dt
+    } else {
+        TICK_SECS
+    };
+    let mut out: Vec<NetAdapterRow> = Vec::new();
+    for (name, crx, ctx) in cur {
+        let Some(&(prx, ptx)) = prev.get(name) else {
+            continue;
+        };
+        out.push(NetAdapterRow {
+            name: name.clone(),
+            rx: crx.saturating_sub(prx) as f64 / dt,
+            tx: ctx.saturating_sub(ptx) as f64 / dt,
+        });
+    }
+    out.sort_by(|a, b| {
+        (b.rx + b.tx)
+            .partial_cmp(&(a.rx + a.tx))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    out
 }
 
 /// 网络明细的每行速率（macOS：后台 nettop 线程发布每进程速率；
@@ -650,6 +737,7 @@ pub fn set_active(kind: Option<u8>) {
     let _ = prev;
     // 切换后旧列表属于上一个视图，立即清空避免「缓存」误导
     *DETAIL_ROWS.lock().unwrap() = None;
+    NET_ADAPTERS.lock().unwrap().clear();
     *ACTIVE_TICKS.lock().unwrap() = 0;
     *DISK_PROC_PREV.lock().unwrap() = None;
     DETAIL_LOADED.store(0, Ordering::Relaxed);
@@ -665,6 +753,18 @@ pub fn set_active(kind: Option<u8>) {
 /// 采样一轮：更新快照 / 历史 / 明细列表。
 /// 主线程定时器（macOS NSTimer / Windows gpui spawn+timer）每 2s 调用一次。
 pub fn tick() {
+    let n = TICK_NO.fetch_add(1, Ordering::Relaxed);
+    let power = {
+        let mut cache = POWER_CACHE.lock().unwrap();
+        let last = cache.as_ref().map(|(tick, _)| *tick);
+        if power_refresh_due(last, n) {
+            let p = metrics::power_status();
+            *cache = Some((n, p));
+            p
+        } else {
+            cache.as_ref().and_then(|(_, p)| *p)
+        }
+    };
     let snap = SAMPLES.with(|cell| {
         let st = &mut *cell.borrow_mut();
 
@@ -703,6 +803,11 @@ pub fn tick() {
             rx += data.received();
             tx += data.transmitted();
         }
+
+        let rx_total = accumulate_total(RX_TOTAL.load(Ordering::Relaxed), rx);
+        let tx_total = accumulate_total(TX_TOTAL.load(Ordering::Relaxed), tx);
+        RX_TOTAL.store(rx_total, Ordering::Relaxed);
+        TX_TOTAL.store(tx_total, Ordering::Relaxed);
 
         // 磁盘读写速率：平台累计字节差分（macOS IOKit 注册表 / Windows 进程 IO 汇总）
         let (disk_read, disk_write) = metrics::disk_rates();
@@ -843,33 +948,42 @@ pub fn tick() {
             2 => {
                 // 网络明细：每网卡速率（sysinfo received/transmitted 是上次刷新以来的差分字节）
                 // 无每进程口径（需 ETW，常驻开销过大），不枚举进程，保持零额外开销
-                let list: Vec<DetailRow> = st
-                    .nets
-                    .iter()
-                    .filter(|(name, _)| !name.starts_with("lo"))
-                    .map(|(name, data)| {
-                        let full_name = name.clone();
-                        DetailRow {
-                            name: truncate(&full_name, 30),
-                            full_name,
-                            value: format!(
-                                "↓{} ↑{}",
-                                fmt_speed(data.received() as f64 / dt),
-                                fmt_speed(data.transmitted() as f64 / dt)
-                            ),
-                            pid: None,
-                            exe: None,
-                            metric: (data.received() + data.transmitted()) as f64,
-                            mine: false,
-                            uptime: None,
-                        }
-                    })
-                    .collect();
+                let mut adapters: Vec<NetAdapterRow> = Vec::new();
+                let mut list: Vec<DetailRow> = Vec::new();
+                for (name, data) in st.nets.iter().filter(|(name, _)| !name.starts_with("lo")) {
+                    let rx = data.received() as f64 / dt;
+                    let tx = data.transmitted() as f64 / dt;
+                    adapters.push(NetAdapterRow {
+                        name: name.clone(),
+                        rx,
+                        tx,
+                    });
+                    let full_name = name.clone();
+                    list.push(DetailRow {
+                        name: truncate(&full_name, 30),
+                        full_name,
+                        value: format!("↓{} ↑{}", fmt_speed(rx), fmt_speed(tx)),
+                        pid: None,
+                        exe: None,
+                        metric: (data.received() + data.transmitted()) as f64,
+                        mine: false,
+                        uptime: None,
+                    });
+                }
+                adapters.sort_by(|a, b| {
+                    (b.rx + b.tx)
+                        .partial_cmp(&(a.rx + a.tx))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.name.cmp(&b.name))
+                });
+                *NET_ADAPTERS.lock().unwrap() = adapters;
                 *DETAIL_ROWS.lock().unwrap() = Some(list.into());
                 mark_detail_loaded(2);
             }
             #[cfg(target_os = "macos")]
             2 => {
+                // 每网卡速率：sysctl(NET_RT_IFLIST2) 64 位计数差分（与 netstat 同源）
+                *NET_ADAPTERS.lock().unwrap() = metrics::net_adapter_rates();
                 // 网络明细：NET_STATS（后台 nettop 发布）→ 补 exe / uptime
                 st.sys.refresh_processes(ProcessesToUpdate::All, true);
                 let stats = NET_STATS.lock().unwrap().clone();
@@ -914,12 +1028,15 @@ pub fn tick() {
             avail_gb: vm.avail as f64 / 1024.0 / 1024.0 / 1024.0,
             rx: rx as f64 / dt,
             tx: tx as f64 / dt,
+            rx_total,
+            tx_total,
             disk_read,
             disk_write,
             swap_used_gb: extra.swap_used.map(gb),
             swap_total_gb: extra.swap_total.map(gb),
             mem_pressure: extra.pressure,
             thermal: metrics::thermal_state(),
+            power,
             sampled: true,
         }
     });
@@ -931,7 +1048,6 @@ pub fn tick() {
     drop(guard);
 
     // 阈值告警：磁盘容量每 DISK_CHECK_TICKS 轮读一次（卷枚举很轻，但不进 2s 高频路径）
-    let n = TICK_NO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if n % crate::alert::DISK_CHECK_TICKS == 0 {
         let vols = volumes();
         *DISK_FREE.lock().unwrap() = crate::alert::worst_free_pct(&vols);
@@ -952,6 +1068,20 @@ pub fn tick() {
 static TICK_NO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// 最近一次检查得到的最低剩余空间百分比（None = 尚未检查或无卷）
 static DISK_FREE: Mutex<Option<f64>> = Mutex::new(None);
+
+/// 本次运行累计流量计数基线（字节）
+static RX_TOTAL: AtomicU64 = AtomicU64::new(0);
+static TX_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// 电池状态刷新间隔（tick）：5 × 2s = 10s；期间复用缓存
+const POWER_REFRESH_TICKS: u64 = 5;
+/// 缓存：(上次读取的 tick, 电池状态)
+static POWER_CACHE: Mutex<Option<(u64, Option<PowerStatus>)>> = Mutex::new(None);
+
+/// 是否到了重新读取电池状态的 tick（纯函数便于单测）
+fn power_refresh_due(last: Option<u64>, now: u64) -> bool {
+    last.is_none_or(|l| now.saturating_sub(l) >= POWER_REFRESH_TICKS)
+}
 
 #[cfg(test)]
 mod tests {
@@ -1054,6 +1184,71 @@ mod tests {
         assert!(is_internal_mount("/dev"));
         assert!(!is_internal_mount("/"));
         assert!(!is_internal_mount("/Volumes/External"));
+    }
+
+    #[test]
+    fn totals_saturate_and_accumulate() {
+        assert_eq!(accumulate_total(0, 100), 100);
+        assert_eq!(accumulate_total(100, 250), 350);
+        assert_eq!(accumulate_total(u64::MAX, 1), u64::MAX);
+    }
+
+    #[test]
+    fn power_cache_refreshes_every_five_ticks() {
+        assert!(power_refresh_due(None, 0));
+        assert!(!power_refresh_due(Some(0), 4));
+        assert!(power_refresh_due(Some(0), 5));
+        assert!(!power_refresh_due(Some(5), 9));
+        assert!(power_refresh_due(Some(5), 10));
+        // 时钟回拨 / tick 重置不触发下溢
+        assert!(!power_refresh_due(Some(100), 50));
+    }
+
+    #[test]
+    fn adapter_rates_diff_fake_counters_and_sort_by_total() {
+        let mut prev = HashMap::new();
+        prev.insert("en0".to_string(), (1_000u64, 2_000u64));
+        prev.insert("utun0".to_string(), (500u64, 0u64));
+        let cur = vec![
+            ("en0".to_string(), 3_000u64, 2_500u64),
+            ("utun0".to_string(), 500u64, 4_500u64),
+            ("newif".to_string(), 100u64, 100u64), // 无基线：跳过
+        ];
+        let rows = adapter_rates(&prev, &cur, 2.0);
+        assert_eq!(rows.len(), 2);
+        // utun0 总速率 (0 + 2250) 大于 en0 (1000 + 250)
+        assert_eq!(rows[0].name, "utun0");
+        assert_eq!(rows[0].rx, 0.0);
+        assert_eq!(rows[0].tx, 2250.0);
+        assert_eq!(rows[1].name, "en0");
+        assert_eq!(rows[1].rx, 1000.0);
+        assert_eq!(rows[1].tx, 250.0);
+        // 计数回绕 / 重置时饱和为 0 而不是负数或巨值
+        let prev2 = HashMap::from([("en0".to_string(), (5_000u64, 5_000u64))]);
+        let cur2 = vec![("en0".to_string(), 10u64, 10u64)];
+        let rows2 = adapter_rates(&prev2, &cur2, 0.0);
+        assert_eq!((rows2[0].rx, rows2[0].tx), (0.0, 0.0));
+    }
+
+    #[test]
+    fn dump_json_outputs_totals_and_power() {
+        let s = Snapshot {
+            rx_total: 123,
+            tx_total: 456,
+            power: Some(PowerStatus {
+                percent: Some(87.5),
+                charging: true,
+                on_ac: true,
+            }),
+            ..Default::default()
+        };
+        let json = dump_json(&s, &Hist::default(), &[], &[]);
+        assert!(json.contains("\"rx_total\":123"));
+        assert!(json.contains("\"tx_total\":456"));
+        assert!(json.contains("\"power\":{\"percent\":87.5,\"charging\":true,\"on_ac\":true}"));
+        // 无电池 → null
+        let none = dump_json(&Snapshot::default(), &Hist::default(), &[], &[]);
+        assert!(none.contains("\"power\":null"));
     }
 
     #[test]

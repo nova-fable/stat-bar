@@ -2,11 +2,18 @@
 //! 系统通知由 `deliver` 派发（macOS：osascript 通知；Windows：托盘气泡）。
 //!
 //! 去重语义：同一次异常只提醒一次；恢复正常后再次越线，仍受静默期约束。
+//!
+//! 可配置规则见 [`AlertConfig`]（持久化由 `prefs::alert_config` / `prefs::set_alert_config` 负责）；
+//! 总通知开关仍由 `prefs::alerts_on()` 控制派发，与按 kind 的启用开关相互独立：
+//! - `AlertConfig::{cpu,mem,disk}_enabled` 决定该 kind 是否参与判定与记录；
+//! - `prefs::alerts_on()` 是全局派发闸门（关闭时仍判定并记录最近告警，只是不弹通知）。
 
+use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::i18n::tr;
-use crate::sampler::MemPressure;
+use crate::sampler::{MemPressure, TICK_SECS};
 
 /// CPU 总使用率高负载阈值（%）
 pub const CPU_HIGH_PCT: f32 = 90.0;
@@ -20,6 +27,17 @@ pub const DISK_FREE_LOW_PCT: f64 = 10.0;
 pub const DISK_CHECK_TICKS: u64 = 30;
 /// 同一类告警的静默期（轮数）：5 分钟
 pub const COOLDOWN_TICKS: u64 = 150;
+/// 最近告警记录保留条数（环形缓冲）
+pub const RECENT_ALERT_MAX: usize = 20;
+
+/// 配置值合理范围（越界一律 clamp）
+pub const CPU_PCT_MIN: f32 = 10.0;
+pub const CPU_PCT_MAX: f32 = 100.0;
+pub const CPU_SUSTAIN_SECS_MAX: u32 = 3600;
+pub const MEM_SUSTAIN_SECS_MAX: u32 = 600;
+pub const DISK_FREE_LOW_PCT_MIN: f64 = 0.0;
+pub const DISK_FREE_LOW_PCT_MAX: f64 = 100.0;
+pub const COOLDOWN_SECS_MAX: u64 = 3600;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AlertKind {
@@ -37,6 +55,132 @@ pub struct AlertEvent {
     pub value: f64,
 }
 
+/// 最近告警记录（环形缓冲条目；`recent_alerts()` 返回旧 → 新）
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AlertRecord {
+    /// 触发时的采样轮次（与 `alert::observe_tick` 的 tick 同基准）
+    pub tick: u64,
+    /// 触发时的 Unix 时间戳（秒）
+    pub timestamp_secs: u64,
+    pub kind: AlertKind,
+    /// 触发时的读数（同 `AlertEvent::value`）
+    pub value: f64,
+}
+
+/// 告警规则配置：秒级时长在评估时按 `TICK_SECS` 换算为 tick（向上取整、至少 1 tick）。
+///
+/// 默认值严格等于旧版硬编码行为：
+/// CPU ≥ 90% 持续 120s（60 tick）、内存 critical 持续 4s（2 tick）、
+/// 磁盘剩余 < 10%、同 kind 静默 300s（150 tick）、三类告警均启用。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AlertConfig {
+    /// CPU 使用率高负载阈值（%）
+    pub cpu_pct: f32,
+    /// CPU 持续越线多少秒后告警
+    pub cpu_sustain_secs: u32,
+    /// 内存 critical 持续多少秒后告警
+    pub mem_sustain_secs: u32,
+    /// 磁盘剩余空间低于该百分比（%）时告警
+    pub disk_free_low_pct: f64,
+    /// 同一类告警的静默期（秒）
+    pub cooldown_secs: u64,
+    /// CPU 告警启用开关
+    pub cpu_enabled: bool,
+    /// 内存告警启用开关
+    pub mem_enabled: bool,
+    /// 磁盘告警启用开关
+    pub disk_enabled: bool,
+}
+
+fn secs_from_ticks_u32(ticks: u32) -> u32 {
+    (ticks as f64 * TICK_SECS).round() as u32
+}
+
+fn secs_from_ticks_u64(ticks: u64) -> u64 {
+    (ticks as f64 * TICK_SECS).round() as u64
+}
+
+/// 秒 → tick：向上取整，至少 1 tick
+pub fn ticks_from_secs(secs: u32) -> u32 {
+    ((secs as f64 / TICK_SECS).ceil() as u32).max(1)
+}
+
+impl Default for AlertConfig {
+    fn default() -> Self {
+        Self {
+            cpu_pct: CPU_HIGH_PCT,
+            cpu_sustain_secs: secs_from_ticks_u32(CPU_SUSTAIN_TICKS),
+            mem_sustain_secs: secs_from_ticks_u32(MEM_SUSTAIN_TICKS),
+            disk_free_low_pct: DISK_FREE_LOW_PCT,
+            cooldown_secs: secs_from_ticks_u64(COOLDOWN_TICKS),
+            cpu_enabled: true,
+            mem_enabled: true,
+            disk_enabled: true,
+        }
+    }
+}
+
+impl AlertConfig {
+    /// 校验并夹紧到合理范围；非有限数值回退默认值
+    pub fn clamped(self) -> Self {
+        let d = Self::default();
+        let cpu_pct = if self.cpu_pct.is_finite() {
+            self.cpu_pct.clamp(CPU_PCT_MIN, CPU_PCT_MAX)
+        } else {
+            d.cpu_pct
+        };
+        let disk_free_low_pct = if self.disk_free_low_pct.is_finite() {
+            self.disk_free_low_pct
+                .clamp(DISK_FREE_LOW_PCT_MIN, DISK_FREE_LOW_PCT_MAX)
+        } else {
+            d.disk_free_low_pct
+        };
+        Self {
+            cpu_pct,
+            cpu_sustain_secs: self.cpu_sustain_secs.min(CPU_SUSTAIN_SECS_MAX),
+            mem_sustain_secs: self.mem_sustain_secs.min(MEM_SUSTAIN_SECS_MAX),
+            disk_free_low_pct,
+            cooldown_secs: self.cooldown_secs.min(COOLDOWN_SECS_MAX),
+            cpu_enabled: self.cpu_enabled,
+            mem_enabled: self.mem_enabled,
+            disk_enabled: self.disk_enabled,
+        }
+    }
+
+    /// CPU 持续时长换算后的 tick 数
+    pub fn cpu_sustain_ticks(&self) -> u32 {
+        ticks_from_secs(self.cpu_sustain_secs)
+    }
+
+    /// 内存 critical 持续时长换算后的 tick 数
+    pub fn mem_sustain_ticks(&self) -> u32 {
+        ticks_from_secs(self.mem_sustain_secs)
+    }
+
+    /// 静默期换算后的 tick 数
+    pub fn cooldown_ticks(&self) -> u64 {
+        (self.cooldown_secs as f64 / TICK_SECS).ceil() as u64
+    }
+
+    /// 配置指纹：用于检测配置变化并重置内部 streak 状态
+    fn fingerprint(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x1000_0000_01b3);
+        };
+        mix(self.cpu_pct.to_bits() as u64);
+        mix(self.cpu_sustain_secs as u64);
+        mix(self.mem_sustain_secs as u64);
+        mix(self.disk_free_low_pct.to_bits());
+        mix(self.cooldown_secs);
+        mix((self.cpu_enabled as u64)
+            | ((self.mem_enabled as u64) << 1)
+            | ((self.disk_enabled as u64) << 2));
+        h
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Track {
     /// 连续越线轮数
@@ -50,16 +194,49 @@ struct Track {
 #[derive(Default)]
 pub struct Engine {
     tracks: [Track; KINDS],
+    /// 上次评估使用的配置指纹（变化时重置 streak / active，保留静默期计时）
+    config_fp: Option<u64>,
 }
 
 impl Engine {
-    /// 喂入一轮判定结果。越线连续达到 `sustain` 轮且未在提醒中、且不在静默期内才返回事件。
+    /// 配置变化时重置各 kind 的连续计数与去重标记，避免旧 streak 在新阈值下误触发
+    fn sync_config(&mut self, fp: u64) {
+        if self.config_fp == Some(fp) {
+            return;
+        }
+        if self.config_fp.is_some() {
+            for t in self.tracks.iter_mut() {
+                *t = Track {
+                    last_fired: t.last_fired,
+                    ..Track::default()
+                };
+            }
+        }
+        self.config_fp = Some(fp);
+    }
+
+    /// 喂入一轮判定结果（使用默认静默期 `COOLDOWN_TICKS`）。
+    /// 越线连续达到 `sustain` 轮且未在提醒中、且不在静默期内才返回事件。
+    #[allow(dead_code)] // 兼容旧接口（单测/下一波 UI 可能复用）
     pub fn observe(
         &mut self,
         tick: u64,
         kind: AlertKind,
         breached: bool,
         sustain: u32,
+        value: f64,
+    ) -> Option<AlertEvent> {
+        self.observe_with(tick, kind, breached, sustain, COOLDOWN_TICKS, value)
+    }
+
+    /// 喂入一轮判定结果（显式静默期 tick 数）
+    pub fn observe_with(
+        &mut self,
+        tick: u64,
+        kind: AlertKind,
+        breached: bool,
+        sustain: u32,
+        cooldown_ticks: u64,
         value: f64,
     ) -> Option<AlertEvent> {
         let t = &mut self.tracks[kind as usize];
@@ -71,12 +248,12 @@ impl Engine {
             return None;
         }
         t.streak = t.streak.saturating_add(1);
-        if t.active || t.streak < sustain {
+        if t.active || t.streak < sustain.max(1) {
             return None;
         }
         t.active = true;
         if t.last_fired
-            .is_some_and(|last| tick.saturating_sub(last) < COOLDOWN_TICKS)
+            .is_some_and(|last| tick.saturating_sub(last) < cooldown_ticks)
         {
             return None;
         }
@@ -92,44 +269,111 @@ pub struct Readings {
     pub disk_free_pct: Option<f64>,
 }
 
-/// 纯函数：一轮读数 → 本轮需要提醒的事件（不含去重状态，便于单测直接构造输入）
+/// 纯函数：按默认配置判定一轮读数（兼容旧测试）
+#[allow(dead_code)]
 pub fn evaluate(engine: &mut Engine, tick: u64, r: &Readings) -> Vec<AlertEvent> {
+    evaluate_with_config(engine, tick, r, &AlertConfig::default())
+}
+
+/// 纯函数：按指定配置判定一轮读数 → 本轮需要提醒的事件
+pub fn evaluate_with_config(
+    engine: &mut Engine,
+    tick: u64,
+    r: &Readings,
+    cfg: &AlertConfig,
+) -> Vec<AlertEvent> {
+    let cfg = cfg.clamped();
+    engine.sync_config(cfg.fingerprint());
+    let cooldown = cfg.cooldown_ticks();
     let mut out = Vec::new();
-    let cpu = engine.observe(
+
+    let cpu_breached = cfg.cpu_enabled && r.cpu >= cfg.cpu_pct;
+    out.extend(engine.observe_with(
         tick,
         AlertKind::Cpu,
-        r.cpu >= CPU_HIGH_PCT,
-        CPU_SUSTAIN_TICKS,
+        cpu_breached,
+        cfg.cpu_sustain_ticks(),
+        cooldown,
         r.cpu as f64,
-    );
-    out.extend(cpu);
-    let mem_breached = r.mem_pressure == Some(MemPressure::Critical);
-    out.extend(engine.observe(
+    ));
+
+    let mem_breached = cfg.mem_enabled && r.mem_pressure == Some(MemPressure::Critical);
+    out.extend(engine.observe_with(
         tick,
         AlertKind::MemPressure,
         mem_breached,
-        MEM_SUSTAIN_TICKS,
+        cfg.mem_sustain_ticks(),
+        cooldown,
         0.0,
     ));
+
     if let Some(free) = r.disk_free_pct {
-        out.extend(engine.observe(tick, AlertKind::DiskLow, free < DISK_FREE_LOW_PCT, 1, free));
+        let disk_breached = cfg.disk_enabled && free < cfg.disk_free_low_pct;
+        out.extend(engine.observe_with(tick, AlertKind::DiskLow, disk_breached, 1, cooldown, free));
     }
     out
 }
 
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
+static RECENT_ALERTS: Mutex<VecDeque<AlertRecord>> = Mutex::new(VecDeque::new());
 
-/// 采样轮末调用：判定并派发通知。返回本轮事件（供调试与测试）。
+/// 最近告警记录：按时间 **旧 → 新** 排列（最多 [`RECENT_ALERT_MAX`] 条）。
+///
+/// 记录发生在事件生成时：即使总通知开关 `prefs::alerts_on()` 关闭或 CLI 模式
+/// 抑制了派发，事件仍照常判定并写入记录。
+#[allow(dead_code)] // 跨 worker 接口，UI 下一波接入
+pub fn recent_alerts() -> Vec<AlertRecord> {
+    RECENT_ALERTS.lock().unwrap().iter().copied().collect()
+}
+
+/// 把本轮事件追加进环形缓冲（纯逻辑，便于单测）
+fn push_records(
+    buf: &mut VecDeque<AlertRecord>,
+    tick: u64,
+    timestamp_secs: u64,
+    events: &[AlertEvent],
+    max: usize,
+) {
+    if max == 0 {
+        return;
+    }
+    for ev in events {
+        buf.push_back(AlertRecord {
+            tick,
+            timestamp_secs,
+            kind: ev.kind,
+            value: ev.value,
+        });
+        while buf.len() > max {
+            buf.pop_front();
+        }
+    }
+}
+
+fn record_events(tick: u64, events: &[AlertEvent]) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut buf = RECENT_ALERTS.lock().unwrap();
+    push_records(&mut buf, tick, now, events, RECENT_ALERT_MAX);
+}
+
+/// 采样轮末调用：从 `prefs::alert_config()` 读取当前配置，判定、记录并按总开关派发。
 pub fn observe_tick(tick: u64, r: &Readings) -> Vec<AlertEvent> {
+    let cfg = crate::prefs::alert_config();
+    observe_tick_with_config(tick, r, &cfg)
+}
+
+/// 指定配置版本的采样轮末判定（供测试与内部复用）；语义同 [`observe_tick`]。
+pub fn observe_tick_with_config(tick: u64, r: &Readings, cfg: &AlertConfig) -> Vec<AlertEvent> {
     let events = {
         let mut guard = ENGINE.lock().unwrap();
-        evaluate(guard.get_or_insert_with(Engine::default), tick, r)
+        evaluate_with_config(guard.get_or_insert_with(Engine::default), tick, r, cfg)
     };
-    // 无越线事件时直接返回，不碰 prefs 锁（高频路径上的微优化）
-    if events.is_empty() {
-        return events;
+    if !events.is_empty() {
+        record_events(tick, &events);
     }
-    // 关闭通知时仍然判定（去重 / 静默期状态照常推进），只是不派发
+    // 关闭通知时仍然判定并记录（去重 / 静默期状态照常推进），只是不派发
     if crate::prefs::alerts_on() {
         events.iter().for_each(deliver);
     }
@@ -156,6 +400,15 @@ pub fn message(ev: &AlertEvent) -> (&'static str, String) {
             format!("{} {:.0}%", tr("剩余空间", "Free space"), ev.value),
         ),
     }
+}
+
+/// 最近告警记录对应的通知标题与正文（复用 `message`）
+#[allow(dead_code)] // 跨 worker 接口，UI 下一波接入
+pub fn record_message(rec: &AlertRecord) -> (&'static str, String) {
+    message(&AlertEvent {
+        kind: rec.kind,
+        value: rec.value,
+    })
 }
 
 /// 系统通知派发是否可用（macOS / Windows；UI 据此决定是否展示通知相关设置）
@@ -326,5 +579,184 @@ mod tests {
         ];
         assert_eq!(worst_free_pct(&vols), Some(5.0));
         assert_eq!(worst_free_pct(&[]), None);
+    }
+
+    #[test]
+    fn default_config_matches_legacy_hardcoded_behavior() {
+        let cfg = AlertConfig::default();
+        assert_eq!(cfg.cpu_pct, CPU_HIGH_PCT);
+        assert_eq!(cfg.cpu_sustain_ticks(), CPU_SUSTAIN_TICKS);
+        assert_eq!(cfg.mem_sustain_ticks(), MEM_SUSTAIN_TICKS);
+        assert_eq!(cfg.disk_free_low_pct, DISK_FREE_LOW_PCT);
+        assert_eq!(cfg.cooldown_ticks(), COOLDOWN_TICKS);
+        assert!(cfg.cpu_enabled && cfg.mem_enabled && cfg.disk_enabled);
+        assert_eq!(cfg.cpu_sustain_secs, 120);
+        assert_eq!(cfg.mem_sustain_secs, 4);
+        assert_eq!(cfg.cooldown_secs, 300);
+    }
+
+    #[test]
+    fn config_clamps_invalid_ranges_and_non_finite() {
+        let cfg = AlertConfig {
+            cpu_pct: f32::NAN,
+            cpu_sustain_secs: u32::MAX,
+            mem_sustain_secs: u32::MAX,
+            disk_free_low_pct: -5.0,
+            cooldown_secs: u64::MAX,
+            ..Default::default()
+        }
+        .clamped();
+        assert_eq!(cfg.cpu_pct, CPU_HIGH_PCT);
+        assert_eq!(cfg.cpu_sustain_secs, CPU_SUSTAIN_SECS_MAX);
+        assert_eq!(cfg.mem_sustain_secs, MEM_SUSTAIN_SECS_MAX);
+        assert_eq!(cfg.disk_free_low_pct, DISK_FREE_LOW_PCT_MIN);
+        assert_eq!(cfg.cooldown_secs, COOLDOWN_SECS_MAX);
+
+        let high = AlertConfig {
+            cpu_pct: 500.0,
+            disk_free_low_pct: 500.0,
+            ..Default::default()
+        }
+        .clamped();
+        assert_eq!(high.cpu_pct, CPU_PCT_MAX);
+        assert_eq!(high.disk_free_low_pct, DISK_FREE_LOW_PCT_MAX);
+    }
+
+    #[test]
+    fn sustain_seconds_convert_to_ticks_rounding_up_and_at_least_one() {
+        assert_eq!(ticks_from_secs(0), 1);
+        assert_eq!(ticks_from_secs(1), 1);
+        assert_eq!(ticks_from_secs(2), 1);
+        assert_eq!(ticks_from_secs(3), 2);
+        assert_eq!(ticks_from_secs(120), 60);
+    }
+
+    #[test]
+    fn custom_threshold_and_sustain_take_effect() {
+        let cfg = AlertConfig {
+            cpu_pct: 50.0,
+            cpu_sustain_secs: 4, // 2 tick
+            ..Default::default()
+        };
+        let mut e = Engine::default();
+        // 低于自定义阈值不越线
+        for t in 0..5 {
+            assert!(evaluate_with_config(&mut e, t, &readings(40.0, None, None), &cfg).is_empty());
+        }
+        // 阈值边界：等于阈值即越线
+        assert!(evaluate_with_config(&mut e, 5, &readings(50.0, None, None), &cfg).is_empty());
+        let fired = evaluate_with_config(&mut e, 6, &readings(50.0, None, None), &cfg);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].kind, AlertKind::Cpu);
+        assert_eq!(fired[0].value, 50.0);
+    }
+
+    #[test]
+    fn disabled_kinds_never_fire_or_accumulate_streak() {
+        let cfg = AlertConfig {
+            cpu_enabled: false,
+            mem_enabled: false,
+            disk_enabled: false,
+            ..Default::default()
+        };
+        let mut e = Engine::default();
+        for t in 0..200 {
+            let r = readings(99.0, Some(MemPressure::Critical), Some(50.0));
+            assert!(evaluate_with_config(&mut e, t, &r, &cfg).is_empty());
+        }
+        // 重新启用后仍需重新累积满持续时长，不能凭旧 streak 立刻触发
+        let enabled = AlertConfig::default();
+        assert!(evaluate_with_config(
+            &mut e,
+            200,
+            &readings(99.0, Some(MemPressure::Critical), Some(50.0)),
+            &enabled
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn config_change_resets_streak_to_avoid_stale_fire() {
+        let a = AlertConfig {
+            cpu_pct: 50.0,
+            cpu_sustain_secs: 4, // 2 tick
+            ..Default::default()
+        };
+        let b = AlertConfig {
+            cooldown_secs: 600, // 只改静默期：指纹变化，旧 streak 重置
+            ..a
+        };
+        let mut e = Engine::default();
+        assert!(evaluate_with_config(&mut e, 0, &readings(80.0, None, None), &a).is_empty());
+        // 本来第 2 轮就该触发，但配置变化后 streak 归零
+        assert!(evaluate_with_config(&mut e, 1, &readings(80.0, None, None), &b).is_empty());
+        // 新一轮需重新连续 2 轮才触发
+        let fired = evaluate_with_config(&mut e, 2, &readings(80.0, None, None), &b);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].kind, AlertKind::Cpu);
+    }
+
+    #[test]
+    fn custom_disk_threshold_and_zero_cooldown() {
+        let cfg = AlertConfig {
+            disk_free_low_pct: 25.0,
+            cooldown_secs: 0,
+            ..Default::default()
+        };
+        let mut e = Engine::default();
+        assert!(evaluate_with_config(&mut e, 0, &readings(0.0, None, Some(25.0)), &cfg).is_empty());
+        let fired = evaluate_with_config(&mut e, 1, &readings(0.0, None, Some(24.9)), &cfg);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].kind, AlertKind::DiskLow);
+        // 静默期为 0：恢复后再次越线立即再次提醒
+        assert!(evaluate_with_config(&mut e, 2, &readings(0.0, None, Some(50.0)), &cfg).is_empty());
+        let again = evaluate_with_config(&mut e, 3, &readings(0.0, None, Some(10.0)), &cfg);
+        assert_eq!(again.len(), 1);
+    }
+
+    #[test]
+    fn recent_alerts_ring_keeps_latest_oldest_first() {
+        let mut buf = VecDeque::new();
+        for t in 0..25u64 {
+            push_records(
+                &mut buf,
+                t,
+                1000 + t,
+                &[AlertEvent {
+                    kind: AlertKind::Cpu,
+                    value: 95.0,
+                }],
+                RECENT_ALERT_MAX,
+            );
+        }
+        let got: Vec<AlertRecord> = buf.iter().copied().collect();
+        assert_eq!(got.len(), RECENT_ALERT_MAX);
+        assert_eq!(got.first().unwrap().tick, 5);
+        assert_eq!(got.last().unwrap().tick, 24);
+        assert_eq!(got.last().unwrap().timestamp_secs, 1024);
+
+        // 同一轮多事件都记录且保持顺序
+        let mut buf2 = VecDeque::new();
+        push_records(
+            &mut buf2,
+            7,
+            42,
+            &[
+                AlertEvent {
+                    kind: AlertKind::Cpu,
+                    value: 95.0,
+                },
+                AlertEvent {
+                    kind: AlertKind::DiskLow,
+                    value: 5.0,
+                },
+            ],
+            RECENT_ALERT_MAX,
+        );
+        assert_eq!(buf2.len(), 2);
+        assert_eq!(buf2[0].kind, AlertKind::Cpu);
+        assert_eq!(buf2[1].kind, AlertKind::DiskLow);
+        let text = record_message(&buf2[1]);
+        assert!(text.1.contains("5%"));
     }
 }

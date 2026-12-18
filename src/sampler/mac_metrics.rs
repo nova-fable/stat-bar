@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use objc2_core_foundation::{CFDictionary, CFNumber, CFNumberType, CFRetained, CFString};
 
-use super::{MemExtra, NetStat, VmMemory, NET_STATS};
+use super::{MemExtra, NetAdapterRow, NetStat, PowerStatus, VmMemory, NET_STATS};
 use crate::fmt::fmt_speed;
 
 // mach_port_deallocate 不在 libc 绑定里，按 extern shim 声明（同 IOKit 的其他用法）
@@ -60,6 +60,9 @@ thread_local! {
     static DISK_KEYS: RefCell<Option<DiskKeys>> = const { RefCell::new(None) };
     /// 每核采样双缓冲（原地交替复用，避免每轮 Vec 分配 + clone）
     static CORE_BUF: RefCell<CoreBuf> = RefCell::new(CoreBuf::default());
+    /// 每网卡累计收发字节上一轮基线（接口名 → (rx, tx)）+ 采样时刻
+    static NET_ADAPTER_PREV: RefCell<Option<(Instant, HashMap<String, (u64, u64)>)>> =
+        const { RefCell::new(None) };
 }
 
 /// 当前线程的 host port（整轮采样共用同一个 send right）
@@ -153,11 +156,29 @@ extern "C" {
         options: libc::c_uint,
     ) -> *mut std::os::raw::c_void;
     fn IOObjectRelease(object: libc::mach_port_t) -> libc::kern_return_t;
+    // 电池 / 电源状态（IOPowerSources，免权限；Copy 前缀返回对象需调用方 CFRelease）
+    fn IOPSCopyPowerSourcesInfo() -> *mut std::os::raw::c_void;
+    fn IOPSCopyPowerSourcesList(blob: *mut std::os::raw::c_void) -> *mut std::os::raw::c_void;
+    fn IOPSGetPowerSourceDescription(
+        blob: *mut std::os::raw::c_void,
+        ps: *mut std::os::raw::c_void,
+    ) -> *mut std::os::raw::c_void;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     fn CFRelease(cf: *mut std::os::raw::c_void);
+    fn CFGetTypeID(cf: *const std::os::raw::c_void) -> usize;
+    // 与 thermal.rs 同一 CoreFoundation 函数签名（*mut c_void），避免跨模块 extern 声明冲突
+    fn CFArrayGetCount(array: *mut std::os::raw::c_void) -> isize;
+    fn CFArrayGetValueAtIndex(
+        array: *mut std::os::raw::c_void,
+        idx: isize,
+    ) -> *mut std::os::raw::c_void;
+    fn CFBooleanGetTypeID() -> usize;
+    fn CFBooleanGetValue(boolean: *const std::os::raw::c_void) -> u8;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFStringGetTypeID() -> usize;
 }
 
 /// 磁盘统计用到的 CFString 键（每线程只创建一次，随线程退出释放）
@@ -239,9 +260,15 @@ unsafe fn disk_io_bytes_for(class: &CStr) -> Option<(u64, u64)> {
 fn disk_io_bytes() -> Option<(u64, u64)> {
     let prefer_nvme = DISK_CLASS.load(Ordering::Relaxed) == 2;
     let order: [(&CStr, u8); 2] = if prefer_nvme {
-        [(c"IONVMeBlockStorageDriver", 2), (c"IOBlockStorageDriver", 1)]
+        [
+            (c"IONVMeBlockStorageDriver", 2),
+            (c"IOBlockStorageDriver", 1),
+        ]
     } else {
-        [(c"IOBlockStorageDriver", 1), (c"IONVMeBlockStorageDriver", 2)]
+        [
+            (c"IOBlockStorageDriver", 1),
+            (c"IONVMeBlockStorageDriver", 2),
+        ]
     };
     for (class, tag) in order {
         // SAFETY: 仅传递类名常量与 CF 对象，按 IOKit 约定释放
@@ -297,16 +324,7 @@ pub(crate) unsafe fn proc_disk_io(pid: u32) -> Option<(u64, u64)> {
 // ---------- 网络详情：nettop 长生命周期子进程 + 流式差分 ----------
 
 /// nettop 参数：长生命周期流式输出，每 2 秒一批 CSV（`-L 0` = 无限样例）
-const NETTOP_ARGS: [&str; 8] = [
-    "-P",
-    "-L",
-    "0",
-    "-s",
-    "2",
-    "-n",
-    "-J",
-    "bytes_in,bytes_out",
-];
+const NETTOP_ARGS: [&str; 8] = ["-P", "-L", "0", "-s", "2", "-n", "-J", "bytes_in,bytes_out"];
 /// poll 超时（毫秒）：决定停止信号与看门狗的响应粒度
 const NET_POLL_MS: i32 = 200;
 /// 一批输出静默多久视为本批结束（毫秒）：nettop 每 2s 一次性吐完一批后空闲
@@ -663,6 +681,215 @@ fn split_key(key: &str) -> (&str, u32) {
     }
 }
 
+// ---------- 每网卡实时速率（sysctl NET_RT_IFLIST2，仅网络详情打开时调用） ----------
+
+/// 接口是否值得在每网卡明细中展示（排除回环与系统虚拟/低功耗接口噪声）
+fn is_display_iface(name: &str) -> bool {
+    const NOISE_PREFIXES: [&str; 8] = [
+        "awdl", "llw", "bridge", "anpi", "gif", "stf", "pktap", "XHC",
+    ];
+    !name.starts_with("lo")
+        && !name.starts_with("ap")
+        && !NOISE_PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+/// 读取全部接口累计收发字节（64 位计数，与 netstat 同源：sysctl NET_RT_IFLIST2）。
+/// 不用 sysinfo 的 Networks：macOS 上读到的计数明显滞后（实测只有 netstat 的 0.1~0.5 倍）。
+///
+/// SAFETY: 标准 sysctl 两步调用；路由消息按 ifm_msglen 逐条前进，
+/// 用 read_unaligned 读取（消息体 4 字节对齐，结构体 packed(4)）。
+unsafe fn iface_counters() -> Option<Vec<(String, u64, u64)>> {
+    let mut mib = [libc::CTL_NET, libc::PF_ROUTE, 0, 0, libc::NET_RT_IFLIST2, 0];
+    let mut len: libc::size_t = 0;
+    if libc::sysctl(
+        mib.as_mut_ptr(),
+        6,
+        std::ptr::null_mut(),
+        &mut len,
+        std::ptr::null_mut(),
+        0,
+    ) != 0
+    {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    if libc::sysctl(
+        mib.as_mut_ptr(),
+        6,
+        buf.as_mut_ptr().cast(),
+        &mut len,
+        std::ptr::null_mut(),
+        0,
+    ) != 0
+    {
+        return None;
+    }
+    buf.truncate(len);
+
+    let mut out: Vec<(String, u64, u64)> = Vec::new();
+    let mut off = 0usize;
+    let hdr_len = std::mem::size_of::<libc::if_msghdr>();
+    while off + hdr_len <= buf.len() {
+        let hdr: libc::if_msghdr = std::ptr::read_unaligned(buf.as_ptr().add(off).cast());
+        let msglen = hdr.ifm_msglen as usize;
+        if msglen == 0 {
+            break;
+        }
+        if u16::from(hdr.ifm_type) == libc::RTM_IFINFO2 as u16
+            && off + std::mem::size_of::<libc::if_msghdr2>() <= buf.len()
+        {
+            let msg: libc::if_msghdr2 = std::ptr::read_unaligned(buf.as_ptr().add(off).cast());
+            let mut name = [0 as libc::c_char; 16];
+            if !libc::if_indextoname(msg.ifm_index.into(), name.as_mut_ptr()).is_null() {
+                let name = std::ffi::CStr::from_ptr(name.as_ptr())
+                    .to_string_lossy()
+                    .into_owned();
+                out.push((name, msg.ifm_data.ifi_ibytes, msg.ifm_data.ifi_obytes));
+            }
+        }
+        off += msglen;
+    }
+    Some(out)
+}
+
+/// 每网卡实时速率（B/s）：上一次调用为基线做差分。仅在网络详情打开期间每 tick 调用一次。
+/// 物理网卡（en/eth/wl）即使空闲也保留，隧道 / 虚拟接口仅在本次有流量时展示。
+pub(crate) fn net_adapter_rates() -> Vec<NetAdapterRow> {
+    // SAFETY: 只读 sysctl，无副作用
+    let Some(all) = (unsafe { iface_counters() }) else {
+        NET_ADAPTER_PREV.with(|c| *c.borrow_mut() = None);
+        return Vec::new();
+    };
+    let cur: Vec<(String, u64, u64)> = all
+        .into_iter()
+        .filter(|(name, _, _)| is_display_iface(name))
+        .collect();
+    let cur_map: HashMap<String, (u64, u64)> = cur
+        .iter()
+        .map(|(name, rx, tx)| (name.clone(), (*rx, *tx)))
+        .collect();
+    let now = Instant::now();
+    let prev = NET_ADAPTER_PREV.with(|c| c.borrow_mut().replace((now, cur_map.clone())));
+    let Some((t0, prev_map)) = prev else {
+        return Vec::new();
+    };
+    let dt = now.duration_since(t0).as_secs_f64().max(0.001);
+    let mut rows = super::adapter_rates(&prev_map, &cur, dt);
+    rows.retain(|r| {
+        r.rx > 0.0
+            || r.tx > 0.0
+            || r.name.starts_with("en")
+            || r.name.starts_with("eth")
+            || r.name.starts_with("wl")
+    });
+    rows.truncate(16);
+    rows
+}
+
+// ---------- 电池 / 电源状态（IOKit IOPowerSources，每 10s 采样一次由 sampler 缓存） ----------
+
+/// 读取 CF 数字为 i64；不是数字或读取失败返回 None
+unsafe fn cf_number_i64(v: *const std::os::raw::c_void) -> Option<i64> {
+    if v.is_null() || CFGetTypeID(v) != CFNumberGetTypeID() {
+        return None;
+    }
+    let mut out: i64 = 0;
+    let num = &*(v as *const CFNumber);
+    num.value(CFNumberType::SInt64Type, &mut out as *mut i64 as *mut _)
+        .then_some(out)
+}
+
+/// 读取 CF 布尔（兼容部分系统返回 0/1 数字的情况）
+unsafe fn cf_bool(v: *const std::os::raw::c_void) -> Option<bool> {
+    if v.is_null() {
+        return None;
+    }
+    let tid = CFGetTypeID(v);
+    if tid == CFBooleanGetTypeID() {
+        Some(CFBooleanGetValue(v) != 0)
+    } else if tid == CFNumberGetTypeID() {
+        cf_number_i64(v).map(|n| n != 0)
+    } else {
+        None
+    }
+}
+
+/// 读取 CF 字符串
+unsafe fn cf_string(v: *const std::os::raw::c_void) -> Option<String> {
+    if v.is_null() || CFGetTypeID(v) != CFStringGetTypeID() {
+        return None;
+    }
+    Some((&*(v as *const CFString)).to_string())
+}
+
+unsafe fn dict_value(dict: &CFDictionary, key: &str) -> *const std::os::raw::c_void {
+    let key = CFString::from_str(key);
+    dict.value(&*key as *const CFString as *const _)
+}
+
+/// 电池 / 电源状态：无电池（Mac mini / Studio 等）或读取失败返回 None。
+/// 使用 IOKit IOPowerSources（免权限，无子进程），调用方按 10s 缓存。
+pub(crate) fn power_status() -> Option<PowerStatus> {
+    // SAFETY: IOPSCopy* 返回的 CF 对象由本函数 CFRelease；IOPSGetPowerSourceDescription
+    // 返回的字典由 blob 持有（Get 规则不额外释放）。
+    unsafe {
+        let blob = IOPSCopyPowerSourcesInfo();
+        if blob.is_null() {
+            return None;
+        }
+        let list = IOPSCopyPowerSourcesList(blob);
+        if list.is_null() {
+            CFRelease(blob);
+            return None;
+        }
+        let count = CFArrayGetCount(list);
+        let mut result = None;
+        for i in 0..count.max(0) {
+            let ps = CFArrayGetValueAtIndex(list, i);
+            if ps.is_null() {
+                continue;
+            }
+            let desc = IOPSGetPowerSourceDescription(blob, ps);
+            if desc.is_null() {
+                continue;
+            }
+            let dict = &*(desc as *const CFDictionary);
+            let ty = cf_string(dict_value(dict, "Type"));
+            let present = cf_bool(dict_value(dict, "Is Present")).unwrap_or(true);
+            if !present {
+                continue;
+            }
+            let cur = cf_number_i64(dict_value(dict, "Current Capacity"));
+            let max = cf_number_i64(dict_value(dict, "Max Capacity"));
+            // 只取内置电池（跳过 UPS / 仅 AC 的电源描述；无 Type 时必须带容量信息）
+            match ty.as_deref() {
+                Some("InternalBattery") => {}
+                Some(_) => continue,
+                None if max.unwrap_or(0) <= 0 => continue,
+                None => {}
+            }
+            let state = cf_string(dict_value(dict, "Power Source State"));
+            let on_ac = state.as_deref() == Some("AC Power");
+            let charging = cf_bool(dict_value(dict, "Is Charging")).unwrap_or(false);
+            let percent = match (cur, max) {
+                (Some(c), Some(m)) if m > 0 => {
+                    Some(((c as f64 / m as f64 * 100.0).clamp(0.0, 100.0)) as f32)
+                }
+                _ => None,
+            };
+            result = Some(PowerStatus {
+                percent,
+                charging,
+                on_ac,
+            });
+            break;
+        }
+        CFRelease(list);
+        CFRelease(blob);
+        result
+    }
+}
+
 // ---------- 交换空间 / 内存压力 / 热压力 / 每核利用率 ----------
 
 /// 每核 tick 采样双缓冲：cur 填新值，计算后与 prev 交换复用
@@ -782,5 +1009,29 @@ pub(crate) fn per_core_split() -> Vec<f32> {
             info_cnt as usize * std::mem::size_of::<i32>(),
         );
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_iface_filters_loopback_and_noise_but_keeps_physical_and_tunnels() {
+        assert!(is_display_iface("en0"));
+        assert!(is_display_iface("utun3"));
+        assert!(is_display_iface("ppp0"));
+        assert!(!is_display_iface("lo0"));
+        assert!(!is_display_iface("awdl0"));
+        assert!(!is_display_iface("llw0"));
+        assert!(!is_display_iface("bridge0"));
+        assert!(!is_display_iface("anpi0"));
+        assert!(!is_display_iface("ap1"));
+    }
+
+    #[test]
+    fn power_status_call_does_not_panic_on_any_hardware() {
+        // 台式机返回 None；笔记本返回 Some；只验证调用链与 CF 释放不崩溃
+        let _ = power_status();
     }
 }

@@ -9,6 +9,8 @@
 //! - `prefs`：设置持久化（底色 / 透明度 / 主题外观 / 语言 / 速率单位选择）
 //! - `nettest`（macOS）/ 同名空实现（其他平台）：测速（总带宽 + 多站点）
 //! - `thermal`（macOS）/ 同名空实现（其他平台）：温度读取（HID 温度传感器）
+//! - `ports`：本机 TCP 监听端口枚举（按需调用）
+//! - `disk_scan`：磁盘大目录按需后台扫描（Top N，可取消）
 //!
 //! 运行：cargo run --release
 //! 调试：--open-panel / --open-settings / --open-cpu / --open-mem / --open-net / --open-disk / --open-speed
@@ -23,10 +25,12 @@ mod tray;
 mod alert;
 mod app;
 mod autostart;
+mod disk_scan;
 mod fmt;
 mod i18n;
 mod icons;
 mod platform;
+mod ports;
 mod prefs;
 mod process_ctl;
 mod sampler;
@@ -88,7 +92,11 @@ fn autostart_cli(args: &[String]) {
             // CLI 查询直接探测真实状态并刷新缓存（用户可能手动改过注册表 / plist）
             println!(
                 "autostart: {}",
-                if autostart::refresh_cache() { "on" } else { "off" }
+                if autostart::refresh_cache() {
+                    "on"
+                } else {
+                    "off"
+                }
             );
             return;
         }

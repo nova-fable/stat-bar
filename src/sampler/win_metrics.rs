@@ -17,6 +17,7 @@ use windows::Wdk::System::SystemInformation::{
     NtQuerySystemInformation, SystemProcessInformation, SystemProcessorPerformanceInformation,
 };
 use windows::Win32::Foundation::{FILETIME, NTSTATUS};
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{
@@ -113,10 +114,8 @@ pub(crate) fn vm_and_extra(_total_bytes: u64) -> (VmMemory, MemExtra) {
         m.compressed = pi.KernelPaged as u64 * page;
         m.active = pi.CommitTotal.saturating_sub(pi.KernelPaged) as u64 * page;
         // 交换空间：Windows 页面文件口径与 macOS 不等价且难以准确拆分，不显示（None）
-        extra.pressure = super::pressure_from_commit(
-            pi.CommitTotal as u64 * page,
-            pi.CommitLimit as u64 * page,
-        );
+        extra.pressure =
+            super::pressure_from_commit(pi.CommitTotal as u64 * page, pi.CommitLimit as u64 * page);
     }
     (m, extra)
 }
@@ -334,6 +333,32 @@ pub(crate) fn thermal_state() -> Option<super::ThermalState> {
     None
 }
 
+/// 由 `SYSTEM_POWER_STATUS` 原始字段换算电源状态（纯函数，便于单测）：
+/// BatteryFlag 128（无系统电池）/ 255（未知）→ None；BatteryLifePercent 255 → percent None。
+fn power_from_raw(ac_line: u8, battery_flag: u8, life_percent: u8) -> Option<super::PowerStatus> {
+    if battery_flag == 128 || battery_flag == 255 {
+        return None;
+    }
+    let percent = if life_percent <= 100 {
+        Some(life_percent as f32)
+    } else {
+        None
+    };
+    Some(super::PowerStatus {
+        percent,
+        charging: battery_flag & 8 != 0,
+        on_ac: ac_line == 1,
+    })
+}
+
+/// 电池 / 电源状态（GetSystemPowerStatus，一次系统调用，调用方按 10s 缓存）
+pub(crate) fn power_status() -> Option<super::PowerStatus> {
+    let mut st = SYSTEM_POWER_STATUS::default();
+    // SAFETY: 传入有效的输出结构指针
+    unsafe { GetSystemPowerStatus(&mut st) }.ok()?;
+    power_from_raw(st.ACLineStatus, st.BatteryFlag, st.BatteryLifePercent)
+}
+
 /// 每核忙碌占比（%）：NtQuerySystemInformation(SystemProcessorPerformanceInformation)。
 /// 每核条目 48 字节：IdleTime / KernelTime（含空闲）/ UserTime，偏移 0 / 8 / 16。
 /// 核数用 GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)（覆盖 >64 核的全部处理器组，
@@ -372,9 +397,8 @@ pub(crate) fn per_core_split() -> Vec<f32> {
                 return buf[..count * PERF_ENTRY]
                     .chunks_exact(PERF_ENTRY)
                     .map(|e| {
-                        let rd = |off: usize| {
-                            u64::from_le_bytes(e[off..off + 8].try_into().unwrap())
-                        };
+                        let rd =
+                            |off: usize| u64::from_le_bytes(e[off..off + 8].try_into().unwrap());
                         let (idle, kernel, user) = (rd(0), rd(8), rd(16));
                         // 内核时间含空闲：忙碌 = 用户 + (内核 − 空闲)，饱和减法避免异常读数下溢
                         (
@@ -400,9 +424,7 @@ pub(crate) fn per_core_split() -> Vec<f32> {
         Some(prev) => cur
             .iter()
             .zip(prev.iter())
-            .map(|(c, p)| {
-                super::busy_pct(c.0.saturating_sub(p.0), c.1.saturating_sub(p.1))
-            })
+            .map(|(c, p)| super::busy_pct(c.0.saturating_sub(p.0), c.1.saturating_sub(p.1)))
             .collect(),
         None => Vec::new(),
     };
@@ -437,6 +459,27 @@ mod tests {
         assert_eq!(io.total, (101, 202));
         assert_eq!(io.per_pid.get(&42), Some(&(100, 200)));
         assert_eq!(io.per_pid.get(&43), Some(&(1, 2)));
+    }
+
+    #[test]
+    fn power_status_maps_battery_and_ac_fields() {
+        let p = power_from_raw(1, 8, 80).expect("有电池应返回 Some");
+        assert!(p.on_ac);
+        assert!(p.charging);
+        assert_eq!(p.percent, Some(80.0));
+
+        let p = power_from_raw(0, 0, 55).expect("有电池应返回 Some");
+        assert!(!p.on_ac);
+        assert!(!p.charging);
+        assert_eq!(p.percent, Some(55.0));
+
+        // BatteryLifePercent 255（未知）不编造 0
+        let p = power_from_raw(1, 0, 255).unwrap();
+        assert_eq!(p.percent, None);
+
+        // 无电池 / 未知状态 → None
+        assert!(power_from_raw(1, 128, 100).is_none());
+        assert!(power_from_raw(1, 255, 100).is_none());
     }
 
     #[test]

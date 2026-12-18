@@ -7,8 +7,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
+use crate::alert::AlertConfig;
 use crate::fmt::SpeedUnit;
-use crate::i18n::{LangChoice, tr};
+use crate::i18n::{tr, LangChoice};
 use crate::ui::{PanelSkin, ThemeChoice};
 
 use imp::{
@@ -34,15 +35,77 @@ const KEY_HIST_WINDOW: &str = "histWindow";
 const KEY_ALERTS: &str = "alertsOn";
 /// 关注名单（进程名关键词，逗号分隔）
 const KEY_PINNED: &str = "pinnedProcs";
+/// 告警：CPU 阈值（%）
+const KEY_ALERT_CPU_PCT: &str = "alertCpuPct";
+/// 告警：CPU 持续秒数
+const KEY_ALERT_CPU_SUSTAIN: &str = "alertCpuSustainSecs";
+/// 告警：内存 critical 持续秒数
+const KEY_ALERT_MEM_SUSTAIN: &str = "alertMemSustainSecs";
+/// 告警：磁盘剩余低阈值（%）
+const KEY_ALERT_DISK_FREE: &str = "alertDiskFreeLowPct";
+/// 告警：静默期（秒）
+const KEY_ALERT_COOLDOWN: &str = "alertCooldownSecs";
+/// 告警：CPU 开关
+const KEY_ALERT_CPU_ENABLED: &str = "alertCpuEnabled";
+/// 告警：内存开关
+const KEY_ALERT_MEM_ENABLED: &str = "alertMemEnabled";
+/// 告警：磁盘开关
+const KEY_ALERT_DISK_ENABLED: &str = "alertDiskEnabled";
+
+/// 持久化层读出的告警原始字段（缺失 / 解析失败为 None，由解析函数回退默认值）
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct AlertRaw {
+    pub cpu_pct: Option<f64>,
+    pub cpu_sustain_secs: Option<i64>,
+    pub mem_sustain_secs: Option<i64>,
+    pub disk_free_low_pct: Option<f64>,
+    pub cooldown_secs: Option<i64>,
+    pub cpu_enabled: Option<i64>,
+    pub mem_enabled: Option<i64>,
+    pub disk_enabled: Option<i64>,
+}
+
+fn nonneg_i64_to_u32(v: Option<i64>, default: u32) -> u32 {
+    match v {
+        Some(x) if x >= 0 => x.min(u32::MAX as i64) as u32,
+        _ => default,
+    }
+}
+
+fn nonneg_i64_to_u64(v: Option<i64>, default: u64) -> u64 {
+    match v {
+        Some(x) if x >= 0 => x as u64,
+        _ => default,
+    }
+}
+
+/// 原始字段 → `AlertConfig`：缺失/非法值回退默认，越界值由 `clamped()` 夹紧
+fn alert_config_from_raw(raw: AlertRaw) -> AlertConfig {
+    let d = AlertConfig::default();
+    AlertConfig {
+        cpu_pct: raw.cpu_pct.map_or(d.cpu_pct, |v| v as f32),
+        cpu_sustain_secs: nonneg_i64_to_u32(raw.cpu_sustain_secs, d.cpu_sustain_secs),
+        mem_sustain_secs: nonneg_i64_to_u32(raw.mem_sustain_secs, d.mem_sustain_secs),
+        disk_free_low_pct: raw.disk_free_low_pct.unwrap_or(d.disk_free_low_pct),
+        cooldown_secs: nonneg_i64_to_u64(raw.cooldown_secs, d.cooldown_secs),
+        cpu_enabled: raw.cpu_enabled.map_or(d.cpu_enabled, |v| v != 0),
+        mem_enabled: raw.mem_enabled.map_or(d.mem_enabled, |v| v != 0),
+        disk_enabled: raw.disk_enabled.map_or(d.disk_enabled, |v| v != 0),
+    }
+    .clamped()
+}
 
 /// macOS 后端：NSUserDefaults（原实现，逻辑不变）
 #[cfg(target_os = "macos")]
 mod imp {
     use super::{
-        KEY_ALERTS, KEY_HIST_WINDOW, KEY_LANG_CHOICE, KEY_PINNED, KEY_SKIN_ALPHA, KEY_SKIN_BASE,
-        KEY_SPEED_UNIT, KEY_STATUS_ITEMS, KEY_THEME_CHOICE,
+        AlertRaw, KEY_ALERTS, KEY_ALERT_COOLDOWN, KEY_ALERT_CPU_ENABLED, KEY_ALERT_CPU_PCT,
+        KEY_ALERT_CPU_SUSTAIN, KEY_ALERT_DISK_ENABLED, KEY_ALERT_DISK_FREE, KEY_ALERT_MEM_ENABLED,
+        KEY_ALERT_MEM_SUSTAIN, KEY_HIST_WINDOW, KEY_LANG_CHOICE, KEY_PINNED, KEY_SKIN_ALPHA,
+        KEY_SKIN_BASE, KEY_SPEED_UNIT, KEY_STATUS_ITEMS, KEY_THEME_CHOICE,
     };
-    use objc2_foundation::{NSUserDefaults, NSString};
+    use crate::alert::AlertConfig;
+    use objc2_foundation::{NSString, NSUserDefaults};
 
     /// objc2 0.6 的 NSInteger 是 isize（64 位平台为 8 字节）
     type NSInteger = isize;
@@ -55,23 +118,19 @@ mod imp {
     }
 
     fn int(key: &str) -> NSInteger {
-        NSUserDefaults::standardUserDefaults()
-            .integerForKey(&NSString::from_str(key))
+        NSUserDefaults::standardUserDefaults().integerForKey(&NSString::from_str(key))
     }
 
     fn double(key: &str) -> f64 {
-        NSUserDefaults::standardUserDefaults()
-            .doubleForKey(&NSString::from_str(key))
+        NSUserDefaults::standardUserDefaults().doubleForKey(&NSString::from_str(key))
     }
 
     fn set_int(key: &str, v: NSInteger) {
-        NSUserDefaults::standardUserDefaults()
-            .setInteger_forKey(v, &NSString::from_str(key));
+        NSUserDefaults::standardUserDefaults().setInteger_forKey(v, &NSString::from_str(key));
     }
 
     fn set_double(key: &str, v: f64) {
-        NSUserDefaults::standardUserDefaults()
-            .setDouble_forKey(v, &NSString::from_str(key));
+        NSUserDefaults::standardUserDefaults().setDouble_forKey(v, &NSString::from_str(key));
     }
 
     pub(super) fn raw_skin_base() -> Option<i64> {
@@ -110,6 +169,31 @@ mod imp {
         NSUserDefaults::standardUserDefaults()
             .stringForKey(&NSString::from_str(KEY_PINNED))
             .map(|s| s.to_string())
+    }
+
+    pub(super) fn raw_alert_fields() -> AlertRaw {
+        AlertRaw {
+            cpu_pct: has(KEY_ALERT_CPU_PCT).then(|| double(KEY_ALERT_CPU_PCT)),
+            cpu_sustain_secs: has(KEY_ALERT_CPU_SUSTAIN).then(|| int(KEY_ALERT_CPU_SUSTAIN) as i64),
+            mem_sustain_secs: has(KEY_ALERT_MEM_SUSTAIN).then(|| int(KEY_ALERT_MEM_SUSTAIN) as i64),
+            disk_free_low_pct: has(KEY_ALERT_DISK_FREE).then(|| double(KEY_ALERT_DISK_FREE)),
+            cooldown_secs: has(KEY_ALERT_COOLDOWN).then(|| int(KEY_ALERT_COOLDOWN) as i64),
+            cpu_enabled: has(KEY_ALERT_CPU_ENABLED).then(|| int(KEY_ALERT_CPU_ENABLED) as i64),
+            mem_enabled: has(KEY_ALERT_MEM_ENABLED).then(|| int(KEY_ALERT_MEM_ENABLED) as i64),
+            disk_enabled: has(KEY_ALERT_DISK_ENABLED).then(|| int(KEY_ALERT_DISK_ENABLED) as i64),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn save_alert_config(cfg: &AlertConfig) {
+        set_double(KEY_ALERT_CPU_PCT, cfg.cpu_pct as f64);
+        set_int(KEY_ALERT_CPU_SUSTAIN, cfg.cpu_sustain_secs as NSInteger);
+        set_int(KEY_ALERT_MEM_SUSTAIN, cfg.mem_sustain_secs as NSInteger);
+        set_double(KEY_ALERT_DISK_FREE, cfg.disk_free_low_pct);
+        set_int(KEY_ALERT_COOLDOWN, cfg.cooldown_secs as NSInteger);
+        set_int(KEY_ALERT_CPU_ENABLED, cfg.cpu_enabled as NSInteger);
+        set_int(KEY_ALERT_MEM_ENABLED, cfg.mem_enabled as NSInteger);
+        set_int(KEY_ALERT_DISK_ENABLED, cfg.disk_enabled as NSInteger);
     }
 
     pub(super) fn save_status_items(mask: i64) {
@@ -162,6 +246,29 @@ fn parse_kv_text(text: &str) -> HashMap<String, String> {
         .collect()
 }
 
+/// 从键值映射解析告警配置的原始字段（非法值 → None，由上层回退默认/clamp）
+#[cfg(any(target_os = "windows", test))]
+fn alert_raw_from_kv_map(map: &HashMap<String, String>) -> AlertRaw {
+    let f64_of = |k: &str| map.get(k).and_then(|v| v.trim().parse::<f64>().ok());
+    let i64_of = |k: &str| map.get(k).and_then(|v| v.trim().parse::<i64>().ok());
+    AlertRaw {
+        cpu_pct: f64_of(KEY_ALERT_CPU_PCT),
+        cpu_sustain_secs: i64_of(KEY_ALERT_CPU_SUSTAIN),
+        mem_sustain_secs: i64_of(KEY_ALERT_MEM_SUSTAIN),
+        disk_free_low_pct: f64_of(KEY_ALERT_DISK_FREE),
+        cooldown_secs: i64_of(KEY_ALERT_COOLDOWN),
+        cpu_enabled: i64_of(KEY_ALERT_CPU_ENABLED),
+        mem_enabled: i64_of(KEY_ALERT_MEM_ENABLED),
+        disk_enabled: i64_of(KEY_ALERT_DISK_ENABLED),
+    }
+}
+
+/// 从键值文本直接解析出 `AlertConfig`（单测覆盖 kv 非法值回退）
+#[cfg(any(target_os = "windows", test))]
+fn alert_config_from_kv_text(text: &str) -> AlertConfig {
+    alert_config_from_raw(alert_raw_from_kv_map(&parse_kv_text(text)))
+}
+
 /// 序列化键值对：按键名排序、每行 `key=value`、无尾随换行
 #[cfg(any(target_os = "windows", test))]
 fn serialize_kv_map(map: &HashMap<String, String>) -> String {
@@ -182,8 +289,7 @@ mod imp {
 
     /// 配置文件路径（%APPDATA% 不可用时返回 None，所有读写退化为空操作）
     fn path() -> Option<PathBuf> {
-        std::env::var_os("APPDATA")
-            .map(|d| PathBuf::from(d).join("StatBar").join("prefs.txt"))
+        std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("StatBar").join("prefs.txt"))
     }
 
     /// 读取全部键值对；文件不存在或无法解析视为空
@@ -262,6 +368,48 @@ mod imp {
 
     pub(super) fn raw_pinned() -> Option<String> {
         get(super::KEY_PINNED)
+    }
+
+    pub(super) fn raw_alert_fields() -> super::AlertRaw {
+        let map = read_map();
+        super::alert_raw_from_kv_map(&map)
+    }
+
+    pub(super) fn save_alert_config(cfg: &crate::alert::AlertConfig) {
+        let mut map = read_map();
+        map.insert(
+            super::KEY_ALERT_CPU_PCT.to_string(),
+            format!("{}", cfg.cpu_pct),
+        );
+        map.insert(
+            super::KEY_ALERT_CPU_SUSTAIN.to_string(),
+            cfg.cpu_sustain_secs.to_string(),
+        );
+        map.insert(
+            super::KEY_ALERT_MEM_SUSTAIN.to_string(),
+            cfg.mem_sustain_secs.to_string(),
+        );
+        map.insert(
+            super::KEY_ALERT_DISK_FREE.to_string(),
+            format!("{}", cfg.disk_free_low_pct),
+        );
+        map.insert(
+            super::KEY_ALERT_COOLDOWN.to_string(),
+            cfg.cooldown_secs.to_string(),
+        );
+        map.insert(
+            super::KEY_ALERT_CPU_ENABLED.to_string(),
+            (cfg.cpu_enabled as i64).to_string(),
+        );
+        map.insert(
+            super::KEY_ALERT_MEM_ENABLED.to_string(),
+            (cfg.mem_enabled as i64).to_string(),
+        );
+        map.insert(
+            super::KEY_ALERT_DISK_ENABLED.to_string(),
+            (cfg.disk_enabled as i64).to_string(),
+        );
+        write_map(&map);
     }
 
     pub(super) fn save_status_items(mask: i64) {
@@ -358,6 +506,7 @@ impl StatusItems {
 
 static STATUS_ITEMS: Mutex<StatusItems> = Mutex::new(StatusItems::DEFAULT);
 static ALERTS_ON: Mutex<bool> = Mutex::new(true);
+static ALERT_CONFIG: Mutex<Option<AlertConfig>> = Mutex::new(None);
 static PINNED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// 当前的状态栏 / 托盘显示项
@@ -385,10 +534,29 @@ pub fn alerts_on() -> bool {
     !ALERT_DELIVERY_SUPPRESSED.load(Ordering::Relaxed) && *ALERTS_ON.lock().unwrap()
 }
 
-/// 设置并持久化告警通知开关
+/// 设置并持久化告警通知开关（全局派发闸门；按 kind 的启用开关见 `AlertConfig`）
 pub fn set_alerts_on(on: bool) {
     *ALERTS_ON.lock().unwrap() = on;
     imp::save_alerts(on);
+}
+
+/// 当前告警规则配置（首次调用时从持久化读取并缓存）
+pub fn alert_config() -> AlertConfig {
+    let mut guard = ALERT_CONFIG.lock().unwrap();
+    if let Some(cfg) = *guard {
+        return cfg;
+    }
+    let cfg = alert_config_from_raw(imp::raw_alert_fields());
+    *guard = Some(cfg);
+    cfg
+}
+
+/// 设置并持久化告警规则配置（自动 clamp 到合理范围）
+#[allow(dead_code)] // 跨 worker 接口，UI 下一波接入
+pub fn set_alert_config(cfg: AlertConfig) {
+    let cfg = cfg.clamped();
+    *ALERT_CONFIG.lock().unwrap() = Some(cfg);
+    imp::save_alert_config(&cfg);
 }
 
 /// 关注名单（进程名关键词，小写）
@@ -418,6 +586,7 @@ pub(crate) fn init_runtime() {
     if let Some(v) = raw_alerts() {
         *ALERTS_ON.lock().unwrap() = v != 0;
     }
+    *ALERT_CONFIG.lock().unwrap() = Some(alert_config_from_raw(imp::raw_alert_fields()));
     if let Some(s) = raw_pinned() {
         let list = s
             .split(',')
@@ -428,9 +597,16 @@ pub(crate) fn init_runtime() {
     }
 }
 
+/// 历史窗口下标校验：范围基于 `sampler::HIST_WINDOWS` 长度，避免硬编码数字
+fn valid_hist_window_index(v: i64) -> Option<usize> {
+    usize::try_from(v)
+        .ok()
+        .filter(|i| *i < crate::sampler::HIST_WINDOWS.len())
+}
+
 /// 历史窗口选项的下标（0 两分钟 / 1 十分钟 / 2 三十分钟）；未设置或非法返回 None
 pub(crate) fn load_hist_window() -> Option<usize> {
-    raw_hist_window().and_then(|v| usize::try_from(v).ok()).filter(|v| *v < 3)
+    raw_hist_window().and_then(valid_hist_window_index)
 }
 
 /// 保存历史窗口选项下标
@@ -544,6 +720,58 @@ mod tests {
         assert_eq!(serialize_kv_map(&m), "a=1\nb=2");
         assert_eq!(parse_kv_text(&serialize_kv_map(&m)), m);
         assert_eq!(serialize_kv_map(&HashMap::new()), "");
+    }
+
+    #[test]
+    fn alert_config_from_raw_defaults_when_missing() {
+        assert_eq!(
+            alert_config_from_raw(AlertRaw::default()),
+            AlertConfig::default()
+        );
+    }
+
+    #[test]
+    fn alert_config_kv_parses_values_and_falls_back_on_invalid() {
+        let text = "alertCpuPct=75.5\nalertCpuSustainSecs=30\nalertMemSustainSecs=bad\n\
+alertDiskFreeLowPct=15\nalertCooldownSecs=600\nalertCpuEnabled=1\n\
+alertMemEnabled=0\nalertDiskEnabled=1\n";
+        let cfg = alert_config_from_kv_text(text);
+        assert_eq!(cfg.cpu_pct, 75.5);
+        assert_eq!(cfg.cpu_sustain_secs, 30);
+        assert_eq!(
+            cfg.mem_sustain_secs,
+            AlertConfig::default().mem_sustain_secs
+        );
+        assert_eq!(cfg.disk_free_low_pct, 15.0);
+        assert_eq!(cfg.cooldown_secs, 600);
+        assert!(cfg.cpu_enabled);
+        assert!(!cfg.mem_enabled);
+        assert!(cfg.disk_enabled);
+
+        // 越界 / 负值 / NaN：clamp 或回退默认，绝不产生非法配置
+        let bad = "alertCpuPct=999\nalertCpuSustainSecs=-5\nalertDiskFreeLowPct=NaN\n\
+alertCooldownSecs=-1\nalertCpuEnabled=0\n";
+        let cfg = alert_config_from_kv_text(bad);
+        assert_eq!(cfg.cpu_pct, 100.0);
+        assert_eq!(
+            cfg.cpu_sustain_secs,
+            AlertConfig::default().cpu_sustain_secs
+        );
+        assert_eq!(
+            cfg.disk_free_low_pct,
+            AlertConfig::default().disk_free_low_pct
+        );
+        assert_eq!(cfg.cooldown_secs, AlertConfig::default().cooldown_secs);
+        assert!(!cfg.cpu_enabled);
+    }
+
+    #[test]
+    fn hist_window_index_bound_tracks_hist_windows_len() {
+        let n = crate::sampler::HIST_WINDOWS.len() as i64;
+        assert_eq!(valid_hist_window_index(0), Some(0));
+        assert_eq!(valid_hist_window_index(n - 1), Some((n - 1) as usize));
+        assert_eq!(valid_hist_window_index(n), None);
+        assert_eq!(valid_hist_window_index(-1), None);
     }
 
     #[test]
