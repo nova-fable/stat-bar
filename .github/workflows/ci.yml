@@ -37,9 +37,7 @@ jobs:
       - name: 安装 Metal Toolchain
         run: xcodebuild -downloadComponent MetalToolchain
 
-      # 现有源码尚未全部经 rustfmt 格式化，先只提示不阻断；格式化后可去掉 continue-on-error
       - name: 检查代码格式
-        continue-on-error: true
         run: cargo fmt --all -- --check
 
       - name: Clippy 静态检查（不把警告当失败）
@@ -74,9 +72,7 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
 
-      # 现有源码尚未全部经 rustfmt 格式化，先只提示不阻断；格式化后可去掉 continue-on-error
       - name: 检查代码格式
-        continue-on-error: true
         run: cargo fmt --all -- --check
 
       - name: Clippy 静态检查（不把警告当失败）

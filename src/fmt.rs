@@ -331,12 +331,18 @@ mod tests {
         assert_eq!(fmt_uptime_lang(42, Lang::En), "42s");
         assert_eq!(fmt_uptime_lang(3 * 60 + 3, Lang::En), "3m 03s");
         assert_eq!(fmt_uptime_lang(2 * 3600 + 15 * 60, Lang::En), "2h 15m");
-        assert_eq!(fmt_uptime_lang(3 * 86_400 + 4 * 3600 + 59, Lang::En), "3d 4h");
+        assert_eq!(
+            fmt_uptime_lang(3 * 86_400 + 4 * 3600 + 59, Lang::En),
+            "3d 4h"
+        );
         // 中文界面按中文单位输出
         assert_eq!(fmt_uptime_lang(42, Lang::Zh), "42秒");
         assert_eq!(fmt_uptime_lang(3 * 60 + 3, Lang::Zh), "3分03秒");
         assert_eq!(fmt_uptime_lang(2 * 3600 + 15 * 60, Lang::Zh), "2小时15分");
-        assert_eq!(fmt_uptime_lang(3 * 86_400 + 4 * 3600 + 59, Lang::Zh), "3天4小时");
+        assert_eq!(
+            fmt_uptime_lang(3 * 86_400 + 4 * 3600 + 59, Lang::Zh),
+            "3天4小时"
+        );
     }
 
     #[test]

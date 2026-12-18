@@ -371,7 +371,7 @@ pub fn dump_json(snap: &Snapshot, h: &Hist, cores: &[f32], volumes: &[Volume]) -
     }
     fn text<T: std::fmt::Debug>(v: Option<T>) -> String {
         v.map_or("null".into(), |v| {
-            format!("\"{}\"", format!("{v:?}").to_lowercase())
+            json_string(&format!("{v:?}").to_lowercase())
         })
     }
     let power = match snap.power {
@@ -423,8 +423,8 @@ pub fn dump_json(snap: &Snapshot, h: &Hist, cores: &[f32], volumes: &[Volume]) -
         .iter()
         .map(|v| {
             format!(
-                "{{\"mount\":{:?},\"total\":{},\"avail\":{},\"used_pct\":{}}}",
-                v.mount,
+                "{{\"mount\":{},\"total\":{},\"avail\":{},\"used_pct\":{}}}",
+                json_string(&v.mount),
                 v.total,
                 v.avail,
                 opt(capacity_used_pct(v.total, v.avail))
@@ -436,6 +436,31 @@ pub fn dump_json(snap: &Snapshot, h: &Hist, cores: &[f32], volumes: &[Volume]) -
         "{{\"snapshot\":{snapshot},\"cores\":[{}],\"history\":{history},\"volumes\":[{vols}]}}",
         arr(cores.iter().copied())
     )
+}
+
+/// JSON 字符串字面量（RFC 8259）：转义 `"`、`\` 与所有控制字符（< 0x20，
+/// 常见字符用短转义 `\b \f \n \r \t`，其余用 `\u00XX`）；非 ASCII 按 UTF-8 原样输出。
+fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// 内存分类明细段（标签 / 数值 / 数据色），内存详情页的分段条与图例消费
@@ -611,6 +636,7 @@ static NET_STATS: Mutex<Vec<NetStat>> = Mutex::new(Vec::new());
 /// 磁盘明细上一轮基线（pid → 累计读写字节），差分出每进程速率
 static DISK_PROC_PREV: Mutex<Option<HashMap<u32, (u64, u64)>>> = Mutex::new(None);
 
+#[allow(dead_code)] // 跨 worker 公开接口，保留兼容（UI 当前使用 detail_rows_arc）
 pub fn detail_rows() -> Vec<DetailRow> {
     DETAIL_ROWS
         .lock()
@@ -1249,6 +1275,41 @@ mod tests {
         // 无电池 → null
         let none = dump_json(&Snapshot::default(), &Hist::default(), &[], &[]);
         assert!(none.contains("\"power\":null"));
+    }
+
+    #[test]
+    fn json_string_escapes_quotes_backslashes_and_control_chars() {
+        assert_eq!(json_string("plain"), "\"plain\"");
+        assert_eq!(json_string("a\"b"), r#""a\"b""#);
+        assert_eq!(json_string("a\\b"), r#""a\\b""#);
+        assert_eq!(
+            json_string("line\n\ttab\r\u{1}\u{1f}"),
+            r#""line\n\ttab\r\u0001\u001f""#
+        );
+        // 非 ASCII 字符（中文 / emoji）保持 UTF-8 原样，无需转义
+        assert_eq!(json_string("磁盘"), "\"磁盘\"");
+    }
+
+    #[test]
+    fn dump_json_escapes_volume_mounts_as_valid_json() {
+        let json = dump_json(
+            &Snapshot {
+                mem_pressure: Some(MemPressure::Normal),
+                ..Default::default()
+            },
+            &Hist::default(),
+            &[],
+            &[Volume {
+                mount: "/Volumes/a\"b\\c\n\t\u{1}".into(),
+                total: 100,
+                avail: 25,
+            }],
+        );
+        assert!(json.contains(r#""mount":"/Volumes/a\"b\\c\n\t\u0001""#));
+        assert!(json.contains("\"mem_pressure\":\"normal\""));
+        // 结构仍然完整：对象括号配对，无裸换行/裸控制字符
+        assert_eq!(json.matches('{').count(), json.matches('}').count());
+        assert!(json.chars().all(|c| c >= ' '));
     }
 
     #[test]

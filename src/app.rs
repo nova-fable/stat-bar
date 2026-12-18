@@ -15,17 +15,17 @@ use objc2::ClassType;
 #[cfg(target_os = "macos")]
 use objc2::MainThreadMarker;
 #[cfg(target_os = "macos")]
-use objc2_app_kit::{NSView, NSScreen, NSVisualEffectView};
+use objc2_app_kit::{NSScreen, NSView, NSVisualEffectView};
 #[cfg(target_os = "macos")]
-use objc2_foundation::{NSRect, NSObjectProtocol};
+use objc2_foundation::{NSObjectProtocol, NSRect};
 #[cfg(target_os = "windows")]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 #[cfg(target_os = "macos")]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, Bounds, Entity, Pixels, Styled, Window, WindowBounds,
-    WindowKind, WindowOptions, point, px, size,
+    point, px, size, AnyWindowHandle, App, AppContext, Bounds, Entity, Pixels, Styled, Window,
+    WindowBounds, WindowKind, WindowOptions,
 };
 
 #[cfg(target_os = "macos")]
@@ -36,9 +36,11 @@ use crate::ui::{self, PanelView, Resource, View};
 
 /// 状态栏/托盘 → GPUI 主线程的指令（经 async_channel 桥接，空闲时零唤醒）
 pub enum PanelCmd {
-    /// 左键点击：面板开着就关，关着就开
+    /// 左键点击 / 菜单「显示·隐藏面板」：面板开着就关，关着就开
     Toggle,
-    /// 托盘菜单「退出」
+    /// 菜单「CPU / 内存 / 网络 / 磁盘详情」「设置」：打开面板并切到指定视图
+    Open(View),
+    /// 菜单「退出」（macOS 状态栏 / Windows 托盘共用同一退出通道）
     Quit,
 }
 
@@ -57,8 +59,9 @@ fn clamp_panel_height(target_h: f32, visible_h: f32) -> f32 {
 /// 各视图高度（切换视图时联动窗口高度）
 /// Home：三张资源卡 + 网络卡累计流量行 + 顶部电池徽章行（无电池时自然留白）
 pub const VIEW_HOME_H: f32 = 744.0;
-/// Settings：包含后续新增项的滚动内容区，适当上调高度并保留滚动访问
-pub const VIEW_SETTINGS_H: f32 = 1380.0;
+/// Settings：外观 + 监控与提醒（6 个显示项开关 / 趋势窗口 / 告警配置）+ 最近告警
+/// + 系统信息与诊断 + 框架信息 / 关于；内容已超出常见小屏可用高度，由滚动容器兜底
+pub const VIEW_SETTINGS_H: f32 = 1680.0;
 /// 内存详情：压力 / swap / 进程明细（实测内容高度，含操作条槽位）
 pub const VIEW_MEM_DETAIL_H: f32 = 910.0;
 /// 网络详情：实时速率 + 累计流量 + 每网卡速率 + 监听端口卡 + 进程明细
@@ -154,6 +157,41 @@ pub fn toggle_panel(cx: &mut App) {
 
     // 单次取值：初始视图与其高度必须来自同一次判断
     let target = initial_view();
+    open_panel_with(cx, target);
+}
+
+/// 从菜单指定视图打开 / 切换面板入口：
+/// - 面板未打开：以目标视图为初始视图打开（不走 `recent_deactivation` 豁免，
+///   点菜单本身会先让面板失焦收起，不能用它吐掉菜单命令）
+/// - 面板已打开：切换现有视图、联动窗口高度并重新激活窗口
+pub fn open_view(cx: &mut App, view: View) {
+    if let Some(handle) = panel_handle() {
+        let updated = handle
+            .update(cx, |_root, window, _cx| {
+                set_panel_frame(window, view_h(&view));
+                window.activate_window();
+            })
+            .is_ok();
+        if updated {
+            if let Some(v) = panel_view() {
+                v.update(cx, |vv, cx| {
+                    vv.apply_view(view);
+                    cx.notify();
+                });
+                return;
+            }
+        }
+        // 窗口 / 视图实体已失效：清理残留引用后按未打开处理
+        PANEL_HANDLE.with(|c| *c.borrow_mut() = None);
+        PANEL_VIEW.with(|c| *c.borrow_mut() = None);
+        invalidate_glass_cache();
+        ui::release_view_resources();
+    }
+    open_panel_with(cx, view);
+}
+
+/// 打开面板并进入指定视图（调用方保证面板当前未打开）
+fn open_panel_with(cx: &mut App, target: View) {
     let bounds = panel_bounds(cx, view_h(&target));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -451,7 +489,7 @@ type SetWindowCompositionAttributeFn = unsafe extern "system" fn(
 fn resolve_set_window_composition_attribute() -> Option<SetWindowCompositionAttributeFn> {
     use std::sync::OnceLock;
 
-    use windows::core::{PCSTR, w};
+    use windows::core::{w, PCSTR};
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
     static RESOLVED: OnceLock<Option<SetWindowCompositionAttributeFn>> = OnceLock::new();
@@ -461,7 +499,8 @@ fn resolve_set_window_composition_attribute() -> Option<SetWindowCompositionAttr
             return None;
         }
         let name = PCSTR::from_raw(c"SetWindowCompositionAttribute".as_ptr().cast());
-        GetProcAddress(user32, name).map(|p| std::mem::transmute::<_, SetWindowCompositionAttributeFn>(p))
+        GetProcAddress(user32, name)
+            .map(|p| std::mem::transmute::<_, SetWindowCompositionAttributeFn>(p))
     })
 }
 
@@ -652,8 +691,7 @@ fn primary_screen_visible_height(mtm: MainThreadMarker) -> Option<f64> {
 /// 回退位置：主屏右上角、紧贴状态栏下方（高度同样 clamp 到可用高度）
 #[cfg(target_os = "macos")]
 fn fallback_bounds(mtm: MainThreadMarker, target_h: f32) -> Bounds<Pixels> {
-    let frame = primary_screen_frame(mtm)
-        .or_else(|| NSScreen::mainScreen(mtm).map(|s| s.frame()));
+    let frame = primary_screen_frame(mtm).or_else(|| NSScreen::mainScreen(mtm).map(|s| s.frame()));
     let visible_h = primary_screen_visible_height(mtm)
         .or_else(|| NSScreen::mainScreen(mtm).map(|s| s.visibleFrame().size.height))
         .unwrap_or_else(|| frame.map(|f| f.size.height).unwrap_or(900.0));
@@ -679,27 +717,15 @@ fn primary_screen_frame(mtm: MainThreadMarker) -> Option<NSRect> {
         .map(|s| s.frame())
 }
 
-/// 调试/测试：延迟打开面板并可选切换到指定视图
+/// 调试/测试：延迟打开面板并可选直接进入指定视图
 pub fn debug_open(cx: &mut App, view: Option<View>) {
     cx.spawn(async move |cx| {
         cx.background_executor()
             .timer(Duration::from_millis(500))
             .await;
-        let _ = cx.update(|app| {
-            toggle_panel(app);
-            if let Some(target) = view {
-                if let Some(handle) = panel_handle() {
-                    let _ = handle.update(app, |_, window, _| {
-                        set_panel_frame(window, view_h(&target));
-                    });
-                }
-                if let Some(v) = panel_view() {
-                    v.update(app, |vv, cx| {
-                        vv.apply_view(target);
-                        cx.notify();
-                    });
-                }
-            }
+        let _ = cx.update(|app| match view {
+            Some(target) => open_view(app, target),
+            None => toggle_panel(app),
         });
     })
     .detach();

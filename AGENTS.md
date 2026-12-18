@@ -24,32 +24,34 @@
 ```
 src/
 ├── main.rs              入口装配（application/主题外观/平台图标/点击桥接/调试参数/无界面 CLI）
-├── platform.rs          平台小门面：系统版本串/打开链接/原生栈文案/刷新常驻图标
+├── platform.rs          平台小门面：系统版本串/系统信息/打开链接/剪贴板/原生栈文案/刷新常驻图标
 ├── app.rs               面板窗口生命周期：打开/定位/按视图联动高度/失焦收起（内含平台分支）
-├── status_item.rs       【仅 macOS】菜单栏状态项：组合图标绘制(CG+CoreText)/点击桥接/采样定时器
-├── tray.rs              【仅 Windows】托盘：图标软件渲染(image)/点击与菜单桥接/失焦竞态记录
+├── status_item.rs       【仅 macOS】菜单栏状态项：组合图标绘制(CG+CoreText)/左键与右键菜单桥接/tooltip/采样定时器
+├── tray.rs              【仅 Windows】托盘：图标软件渲染(image)/左键与右键菜单桥接/tooltip/失焦竞态记录
+├── ports.rs             本机 TCP 监听端口枚举（按需调用，无常驻轮询）
+├── disk_scan.rs         磁盘大目录按需后台扫描（Top N，可取消）
 ├── alert.rs             阈值告警状态机（持续时长/去重/静默期，纯逻辑）+ 平台通知派发
 ├── autostart.rs         开机自启（macOS LaunchAgent plist / Windows HKCU Run 值）
 ├── process_ctl.rs       结束进程后端（安全边界判定；macOS SIGTERM/SIGKILL / Windows WM_CLOSE/TerminateProcess）
 ├── sampler.rs           采样编排与数据模型（快照/历史/明细发布，平台无关）
 ├── sampler/
 │   ├── mac_metrics.rs   【仅 macOS】host_statistics64/host_processor_info/IOKit/proc_pid_rusage/nettop/sysctl
-│   └── win_metrics.rs   【仅 Windows】GetSystemTimes/GetPerformanceInfo/NtQuerySystemInformation(IO_COUNTERS、每核)
+│   └── win_metrics.rs   【仅 Windows】GetSystemTimes/GetPerformanceInfo/NtQuerySystemInformation(IO_COUNTERS、每核)/GetProcessIoCounters
 ├── nettest.rs           【仅 macOS】网速测试（networkQuality 总带宽 + curl 多站点 + 实时速率采样）
-├── nettest_stub.rs      【非 macOS】测速同名空实现桩（SUPPORTED=false，UI 据此隐藏入口）
+├── nettest_stub.rs      【非 macOS】测速同名实现桩（Windows 仅 curl 多站点测速，BANDWIDTH_SUPPORTED=false）
 ├── thermal.rs           【仅 macOS】温度读取（HID 传感器：CPU die / SSD NAND，后台线程发布）
 ├── thermal_stub.rs      【非 macOS】温度同名空实现桩（恒返回 None，不编造数值）
-├── prefs.rs             设置持久化（macOS NSUserDefaults / Windows %APPDATA% 键值文件）
+├── prefs.rs             设置持久化（macOS NSUserDefaults / Windows %APPDATA% 键值文件；含亮暗双槽底色）
 ├── i18n.rs              界面国际化：中文/英文（跟随系统语言，按平台读取）
 ├── icons.rs             进程应用图标提取（macOS NSWorkspace / Windows SHGetFileInfo）
 ├── fmt.rs               数值格式化与速率单位换算
 └── ui/                  面板视图（跨平台，不 import 任何平台 crate）
-    ├── mod.rs           PanelView 根视图 + View/Resource 状态机 + 主题三态 + 共享部件
-    ├── home.rs          主视图（三张资源卡，点击进入详情）
-    ├── detail.rs        资源详情视图（大图 + 明细列表；内存分段消费 sampler::mem_segments）
-    ├── procs.rs         进程明细交互（搜索/排序/关注置顶/二次确认结束，只消费已采样明细）
-    ├── speedtest.rs     测速视图（半圆仪表盘 + 站点测速卡 + 单位切换；仅 macOS 有入口）
-    └── settings.rs      设置视图（外观/语言/显示项/趋势窗口/告警开关/开机自启/版本与框架信息）
+    ├── mod.rs           PanelView 根视图 + View/Resource 状态机 + 主题三态/亮暗双槽底色 + 共享部件
+    ├── home.rs          主视图（三张资源卡 + 累计流量 + 电池徽章）
+    ├── detail.rs        资源详情视图（大图 + 明细列表 + 监听端口/磁盘扫描/温度趋势等）
+    ├── procs.rs         进程明细交互（搜索/排序/应用聚合/关注置顶/二次确认结束，只消费已采样明细）
+    ├── speedtest.rs     测速视图（半圆仪表盘 + 站点测速卡 + 单位切换；Windows 仅站点测速）
+    └── settings.rs      设置视图（外观/语言/显示项/趋势窗口/告警配置与最近告警/开机自启/系统信息与诊断/版本与框架信息）
 ```
 
 改动代码时遵守现有分层：**采样逻辑进 `sampler`（平台数据源进对应 `*_metrics`），
@@ -109,10 +111,16 @@ UI 层不做 cfg。**纯 macOS 能力的模块（`nettest` / `thermal`）整体�
   菜单栏文字样式用 `button.setFont(monospacedDigit)` 实现
 - 状态栏窗口在布局完成前 frame 退化（如 122x0）——定位前检查并回退
 - 经典 `CGBitmapContextCreate` 不在 objc2-core-graphics 绑定里，用 extern "C" shim 声明
+- 状态栏 tooltip 用 `button.setToolTip`（需缓存上次字符串，相同则跳过）；右键菜单用
+  `button.sendActionOn(LeftMouseUp | RightMouseUp)` 把右键也送进 action，action 内用
+  `NSApp.currentEvent` 的事件类型 / `Control` 修饰键区分左键 toggle 与右键菜单：每次弹出前
+  按当前语言重建 `NSMenu`（需 Cargo.toml 的 `NSMenu` / `NSMenuItem` features）
 
 **CoreText**
 - macOS 27 的 CoreText.tbd 不导出 `CTLineGetWidth`——行宽用
   `CTLine::typographic_bounds` 拿
+- 菜单栏百分比文字项与图形项共用缓存的 17px 等宽字体；宽度按实测 CTLine 宽度累加，
+  单行基线 22（两行堆叠基线 30 / 10）
 
 **测速（nettest）**
 - `networkQuality -c` 只在结束时输出一次 JSON，过程内没有速率——仪表盘的实时值
@@ -139,9 +147,12 @@ UI 层不做 cfg。**纯 macOS 能力的模块（`nettest` / `thermal`）整体�
   CPU 取 `tdie*` 的最大值（实测随负载 50.6 → 59.4°C 再回落，可验证有效性）
 - **没有内存温度传感器**：Apple Silicon 的 LPDDR 在封装内，HID 与 SMC 都不暴露，
   内存详情页因此不显示温度
-- 详情页高度是实测出来的固定像素（以 `src/app.rs` 的 `VIEW_*_H` 为准，当前：
-  主页 686、设置 986、CPU 973、内存 910、网络 683、磁盘 885、测速 713），
-  温度徽标 / 每核条带 / 进程操作条槽位都会改变布局，改动后要重新实测并同步常量
+- 面板高度常量是固定像素（以 `src/app.rs` 顶部的 `VIEW_*_H` 为准，当前：
+  主页 744、设置 1680、内存详情 910、网络详情 1000、CPU 详情 1100、磁盘详情 1100、测速 713）；
+  内容超出时由滚动容器兜底，但改动卡片布局后仍需在真机复测并同步常量
+- 面板底色按亮/暗各存一槽（`prefs::skinBaseDark` / `skinBaseLight`，旧单槽 `skinBase`
+  按底色极性迁移）：切换主题只在两槽间切换、不覆盖另一极性槽；改底色只写当前极性槽，
+  改透明度只写 `skinAlpha`
 - 硬件相关的温度测试依赖真实 Apple Silicon 传感器（CI 机器可能读不到），
   这类测试须标 `#[ignore]`；CI 用 `-- --skip thermal::tests` 只跑纯逻辑与跨平台单测
 
@@ -169,7 +180,11 @@ UI 层不做 cfg。**纯 macOS 能力的模块（`nettest` / `thermal`）整体�
 **Windows / tray-icon / gpui Windows 后端**
 - **退出模式**：非 macOS 平台 gpui 默认最后一个窗口关闭即退出进程
   （`QuitMode::Default`）——托盘常驻应用必须 `with_quit_mode(QuitMode::Explicit)`，
-  退出只走托盘菜单的显式 `App::quit()`
+  退出走托盘菜单的显式 `App::quit()`（`PanelCmd::Quit` → `shutdown_runtime` → quit；
+  macOS 右键菜单退出也走同一通道和清理路径）
+- 托盘右键菜单项需长期持有 `MenuItem` 句柄：语言切换时逐项 `set_text` 原地刷新；
+  菜单「打开某视图」发 `PanelCmd::Open(View)` 走 `app::open_view`，不走 `recent_deactivation`
+  豁免（点菜单会导致面板先失焦收起，命令到达后仍须按目标视图重新打开）
 - **高度联动**：`window.resize` 是异步 SetWindowPos 且锚定旧原点——需要同时
   改位置时（面板底边锚任务栏、向上生长）不要与它混用（会互相覆盖），
   绕过它用一次 SetWindowPos 设 (x, y, w, h)（`app::set_panel_frame_win`），
@@ -219,7 +234,7 @@ cargo run --release -- --open-cpu      # 启动即进 CPU 详情
 cargo run --release -- --open-mem      # 启动即进内存详情
 cargo run --release -- --open-net      # 启动即进网络详情
 cargo run --release -- --open-disk     # 启动即进磁盘详情
-cargo run --release -- --open-speed    # 启动即进测速（测速能力仅 macOS）
+cargo run --release -- --open-speed    # 启动即进测速（非 macOS 仅站点测速）
 cargo run --release -- --open-settings # 启动即进设置
 cargo run --release -- --dump-json [--ticks N]  # 无界面采样 N 轮（默认 2）输出 JSON 后退出
 cargo run --release -- --autostart [on|off]     # 查询/设置当前用户开机自启后退出
@@ -230,11 +245,21 @@ cargo run --release -- --autostart [on|off]     # 查询/设置当前用户开�
 面板冻结/卡死用 `sample <pid> 2 -file out.txt` 采样定位
 （主线程卡在 `Mutex::lock` = 我们的自死锁，见上）。
 
+本地检查命令：
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets --locked
+cargo test --locked                            # 纯逻辑单测；温度传感器测试默认 ignored
+cargo test --locked -- --skip thermal::tests   # 与 CI 的 macOS job 一致
+```
+
 macOS 路径无法在 Windows 上编译验证——本地改完 macOS 相关代码后，
 编译正确性由 CI（`ci.yml` 的 macOS job）兜底；Windows 路径本地
-`cargo build --release --locked` 直接验证。CI 会跑 `cargo test --locked`、
-`cargo clippy --all-targets --locked` 与 `cargo fmt --all -- --check`
-（格式检查在基础版本仍为非阻断，格式化完成后改为阻断）。
+`cargo build --release --locked` 直接验证，macOS 上也可交叉静态验证：
+`RC=/opt/homebrew/bin/x86_64-w64-mingw32-windres cargo check --tests --target x86_64-pc-windows-msvc`。
+CI 会跑 `cargo fmt --all -- --check`（阻断）、`cargo clippy --all-targets --locked`、
+`cargo test --locked` 与打包/构建步骤。
 
 ## 速率单位、温度历史与告警配置（0.6）
 
@@ -247,6 +272,11 @@ macOS 路径无法在 Windows 上编译验证——本地改完 macOS 相关代�
 - 新能力（监听端口、磁盘占用扫描、电池、应用聚合、累计流量 / 每网卡明细、系统信息与
   诊断复制）遵循统一原则：按需触发 / 面板打开才采样、读不到不编造、平台差异通过
   `sampler` 发布函数或同名桩吸收，UI 层不 import 平台 crate
+- 菜单栏 / 托盘显示项由 `prefs::StatusKind`（`Cpu/Mem/Net/Disk/CpuText/MemText`，位掩码
+  `StatusItems`，至少保留一项）驱动：默认仅 CPU 趋势 + 内存条 + 网速，磁盘 IO 与文字项
+  默认关闭；tooltip 中文字项与对应图形项共用同一数值、只输出一次
+- `--dump-json` 的字符串字段一律经 `sampler::json_string` 转义（`"` `\` 与控制字符），
+  不得用 Rust `{:?}` 代替（`\u{...}` 不是合法 JSON 转义）
 
 ## 风格
 

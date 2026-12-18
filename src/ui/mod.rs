@@ -8,20 +8,20 @@ mod speedtest;
 
 use std::time::Duration;
 
-use gpui_kit::{
-    App, AppContext, Context, Div, Entity, FocusHandle, FontWeight, Hsla, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, PathBuilder, Pixels, Point, Render, SharedString,
-    Styled, Subscription, Window, canvas, div, point, px, rgb,
-};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
+use gpui_kit::{
+    canvas, div, point, px, rgb, App, AppContext, Context, Div, Entity, FocusHandle, FontWeight,
+    Hsla, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathBuilder, Pixels, Point,
+    Render, SharedString, Styled, Subscription, Window,
+};
 
-use gpui_kit::component::Icon;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::chart::AreaChart;
 use gpui_kit::component::theme::{ActiveTheme, Theme, ThemeMode};
-use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 
 use crate::app;
 use crate::i18n::tr;
@@ -114,7 +114,7 @@ static PANEL_SKIN: std::sync::Mutex<PanelSkin> = std::sync::Mutex::new(PanelSkin
 });
 
 /// 暗 / 亮两组底色各记一个槽（[暗色组, 亮色组]）：切换主题只切槽，不丢失各组上次选择。
-/// 持久化目前只有单槽（prefs::save_skin），两槽落盘需 prefs 新增键（见交付报告）。
+/// 两槽分别持久化到 prefs（skinBaseDark / skinBaseLight），旧单槽 skinBase 按极性迁移。
 static SKIN_SLOTS: std::sync::Mutex<[[f32; 3]; 2]> =
     std::sync::Mutex::new([SKIN_PRESETS[0], SKIN_PRESETS[SKIN_DARK_END]]);
 
@@ -123,23 +123,20 @@ pub(crate) fn panel_skin() -> PanelSkin {
 }
 
 pub(crate) fn set_panel_base(base: [f32; 3]) {
-    let snapshot = {
+    let light = skin_slot_index(&base) == 1;
+    {
         let mut slots = SKIN_SLOTS.lock().unwrap();
-        slots[skin_slot_index(&base)] = base;
-        let mut skin = PANEL_SKIN.lock().unwrap();
-        skin.base = base;
-        *skin
-    };
-    crate::prefs::save_skin(snapshot);
+        slots[usize::from(light)] = base;
+        PANEL_SKIN.lock().unwrap().base = base;
+    }
+    // 只写当前极性的槽，不覆盖另一极性槽
+    crate::prefs::save_skin_base(base);
 }
 
 pub(crate) fn set_panel_alpha(alpha: f32) {
-    let snapshot = {
-        let mut skin = PANEL_SKIN.lock().unwrap();
-        skin.alpha = alpha.clamp(0.3, 1.0);
-        *skin
-    };
-    crate::prefs::save_skin(snapshot);
+    let alpha = alpha.clamp(0.3, 1.0);
+    PANEL_SKIN.lock().unwrap().alpha = alpha;
+    crate::prefs::save_skin_alpha(alpha);
 }
 
 /// 底色亮度（Rec.709 加权）：区分亮 / 深色两组预设的极性
@@ -153,16 +150,15 @@ fn skin_slot_index(base: &[f32; 3]) -> usize {
 }
 
 /// 底色与主题极性对齐：主题亮暗切换后，底色若属于另一组则切到该组上次记住的底色
-/// （从未选过时用该组默认色；避免亮色主题配深色底色导致边缘文字不可读）
+/// （从未选过时用该组默认预设；只切当前生效槽，不覆盖原极性槽的保存值，
+/// 避免亮色主题配深色底色导致边缘文字不可读）
 fn reconcile_skin(cx: &App) {
     let want_light = !cx.theme().mode.is_dark();
     let skin = panel_skin();
     if skin_is_light(&skin.base) != want_light {
         let slot = usize::from(want_light);
         let remembered = SKIN_SLOTS.lock().unwrap()[slot];
-        // 只切内存中的当前底色，不立即覆盖持久化槽（两槽持久化待 prefs 扩展）
-        let mut skin = PANEL_SKIN.lock().unwrap();
-        skin.base = remembered;
+        PANEL_SKIN.lock().unwrap().base = remembered;
     }
 }
 
@@ -224,9 +220,25 @@ pub(crate) fn init_theme(cx: &mut App) {
     if let Some(choice) = crate::prefs::load_theme_choice() {
         *THEME_CHOICE.lock().unwrap() = choice;
     }
-    if let Some(skin) = crate::prefs::load_skin() {
-        SKIN_SLOTS.lock().unwrap()[skin_slot_index(&skin.base)] = skin.base;
-        *PANEL_SKIN.lock().unwrap() = skin;
+    let prefs = crate::prefs::load_skin_prefs();
+    let active_base = {
+        let mut slots = SKIN_SLOTS.lock().unwrap();
+        // 未选过的极性槽保留默认预设；已保存的槽各自恢复（互不覆盖）
+        if let Some(base) = prefs.light_base {
+            slots[1] = base;
+        }
+        if let Some(base) = prefs.dark_base {
+            slots[0] = base;
+        }
+        slots[0]
+    };
+    {
+        let mut skin = PANEL_SKIN.lock().unwrap();
+        // 当前底色先取暗色槽，随后 apply_theme → reconcile_skin 按主题极性切到目标槽
+        skin.base = active_base;
+        if let Some(alpha) = prefs.alpha {
+            skin.alpha = alpha;
+        }
     }
     apply_theme(theme_choice(), None, cx);
 }
@@ -296,23 +308,23 @@ impl PanelView {
         // 每 2s 通知重绘；测速进行中加快到 0.5s（倒计时 / 进度即时刷新）。
         // 设置视图没有实时数据，不参与周期重绘（完全靠交互事件触发）；
         // 窗口关闭（update 失败）时退出循环
-        cx.spawn(async move |this, cx| {
-            loop {
-                let fast = this
-                    .update(cx, |v, _| v.view == View::SpeedTest && crate::nettest::is_running())
-                    .unwrap_or(false);
-                let secs = if fast { 0.5 } else { sampler::TICK_SECS };
-                cx.background_executor()
-                    .timer(Duration::from_secs_f64(secs))
-                    .await;
-                let alive = this.update(cx, |v, cx| {
-                    if v.view != View::Settings {
-                        cx.notify();
-                    }
-                });
-                if alive.is_err() {
-                    break;
+        cx.spawn(async move |this, cx| loop {
+            let fast = this
+                .update(cx, |v, _| {
+                    v.view == View::SpeedTest && crate::nettest::is_running()
+                })
+                .unwrap_or(false);
+            let secs = if fast { 0.5 } else { sampler::TICK_SECS };
+            cx.background_executor()
+                .timer(Duration::from_secs_f64(secs))
+                .await;
+            let alive = this.update(cx, |v, cx| {
+                if v.view != View::Settings {
+                    cx.notify();
                 }
+            });
+            if alive.is_err() {
+                break;
             }
         })
         .detach();
@@ -326,7 +338,7 @@ impl PanelView {
         });
         cx.subscribe(&slider_state, move |_, _, event, cx| {
             if let SliderEvent::Change(SliderValue::Single(x))
-                | SliderEvent::Release(SliderValue::Single(x)) = event
+            | SliderEvent::Release(SliderValue::Single(x)) = event
             {
                 set_panel_alpha(x / 100.0);
                 cx.notify();
@@ -381,8 +393,6 @@ impl PanelView {
     fn view_h(&self) -> f32 {
         app::view_h(&self.view)
     }
-
-
 }
 
 impl Render for PanelView {
@@ -434,9 +444,7 @@ impl Render for PanelView {
         let content = match self.view {
             View::Home => home::render(cx, &theme, &sampler::snapshot()),
             View::Settings => settings::render(cx, &theme, &self.slider_state),
-            View::Detail(r) => {
-                detail::render(cx, &theme, r, &sampler::snapshot(), &mut self.procs)
-            }
+            View::Detail(r) => detail::render(cx, &theme, r, &sampler::snapshot(), &mut self.procs),
             View::SpeedTest => speedtest::render(cx, &theme),
         };
         // 内容区纵向滚动（gpui-kit ScrollableElement：滚动条 / 惯性滚动 / 主题外观走库实现）：
@@ -797,63 +805,66 @@ pub(crate) fn disk_io_chart(read: Vec<f32>, write: Vec<f32>, height: f32) -> imp
     let write_fill = lighten(write_color, 0.6);
     div().h(px(height)).child(
         // canvas 默认布局尺寸为 0，必须显式撑满容器
-        canvas(|_, _, _| (), move |bounds, (), window, _| {
-            let n = reads.len().min(writes.len());
-            if n < 2 {
-                return;
-            }
-            let w = bounds.size.width.as_f32();
-            let h = bounds.size.height.as_f32();
-            let left = bounds.origin.x.as_f32();
-            let mid = bounds.origin.y.as_f32() + h / 2.0;
-            let half = h / 2.0;
-            let peak = reads
-                .iter()
-                .chain(writes.iter())
-                .copied()
-                .fold(0.0f32, f32::max)
-                .max(1.0);
-            let x_at = |i: usize| left + w * i as f32 / (n - 1) as f32;
-            let draw_band =
-                |values: &[f32], up: bool, fill: Hsla, stroke: Hsla, window: &mut Window| {
-                    let pts: Vec<Point<Pixels>> = values[..n]
-                        .iter()
-                        .enumerate()
-                        .map(|(i, v)| {
-                            let y = if up {
-                                mid - v / peak * half
-                            } else {
-                                mid + v / peak * half
-                            };
-                            point(px(x_at(i)), px(y))
-                        })
-                        .collect();
-                    // 填充：中线两端与曲线围合
-                    let mut fill_builder = PathBuilder::fill();
-                    fill_builder.move_to(point(px(x_at(0)), px(mid)));
-                    for p in &pts {
-                        fill_builder.line_to(*p);
-                    }
-                    fill_builder.line_to(point(px(x_at(n - 1)), px(mid)));
-                    if let Ok(path) = fill_builder.build() {
-                        window.paint_path(path, fill);
-                    }
-                    // 描边：曲线本身
-                    let mut stroke_builder = PathBuilder::stroke(px(1.5));
-                    for (i, p) in pts.iter().enumerate() {
-                        if i == 0 {
-                            stroke_builder.move_to(*p);
-                        } else {
-                            stroke_builder.line_to(*p);
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                let n = reads.len().min(writes.len());
+                if n < 2 {
+                    return;
+                }
+                let w = bounds.size.width.as_f32();
+                let h = bounds.size.height.as_f32();
+                let left = bounds.origin.x.as_f32();
+                let mid = bounds.origin.y.as_f32() + h / 2.0;
+                let half = h / 2.0;
+                let peak = reads
+                    .iter()
+                    .chain(writes.iter())
+                    .copied()
+                    .fold(0.0f32, f32::max)
+                    .max(1.0);
+                let x_at = |i: usize| left + w * i as f32 / (n - 1) as f32;
+                let draw_band =
+                    |values: &[f32], up: bool, fill: Hsla, stroke: Hsla, window: &mut Window| {
+                        let pts: Vec<Point<Pixels>> = values[..n]
+                            .iter()
+                            .enumerate()
+                            .map(|(i, v)| {
+                                let y = if up {
+                                    mid - v / peak * half
+                                } else {
+                                    mid + v / peak * half
+                                };
+                                point(px(x_at(i)), px(y))
+                            })
+                            .collect();
+                        // 填充：中线两端与曲线围合
+                        let mut fill_builder = PathBuilder::fill();
+                        fill_builder.move_to(point(px(x_at(0)), px(mid)));
+                        for p in &pts {
+                            fill_builder.line_to(*p);
                         }
-                    }
-                    if let Ok(path) = stroke_builder.build() {
-                        window.paint_path(path, stroke);
-                    }
-                };
-            draw_band(&reads, true, read_fill, read_color, window);
-            draw_band(&writes, false, write_fill, write_color, window);
-        })
+                        fill_builder.line_to(point(px(x_at(n - 1)), px(mid)));
+                        if let Ok(path) = fill_builder.build() {
+                            window.paint_path(path, fill);
+                        }
+                        // 描边：曲线本身
+                        let mut stroke_builder = PathBuilder::stroke(px(1.5));
+                        for (i, p) in pts.iter().enumerate() {
+                            if i == 0 {
+                                stroke_builder.move_to(*p);
+                            } else {
+                                stroke_builder.line_to(*p);
+                            }
+                        }
+                        if let Ok(path) = stroke_builder.build() {
+                            window.paint_path(path, stroke);
+                        }
+                    };
+                draw_band(&reads, true, read_fill, read_color, window);
+                draw_band(&writes, false, write_fill, write_color, window);
+            },
+        )
         .w_full()
         .h_full(),
     )

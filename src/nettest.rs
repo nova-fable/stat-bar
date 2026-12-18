@@ -354,14 +354,7 @@ fn iface_totals() -> Option<(u64, u64)> {
     // SAFETY: 标准 sysctl 两步调用（先取长度再取数据）；路由消息按 ifm_msglen
     // 逐条前进，用 read_unaligned 读取（消息体 4 字节对齐，结构体是 packed(4)）
     unsafe {
-        let mut mib = [
-            libc::CTL_NET,
-            libc::PF_ROUTE,
-            0,
-            0,
-            libc::NET_RT_IFLIST2,
-            0,
-        ];
+        let mut mib = [libc::CTL_NET, libc::PF_ROUTE, 0, 0, libc::NET_RT_IFLIST2, 0];
         let mut len: libc::size_t = 0;
         if libc::sysctl(
             mib.as_mut_ptr(),
@@ -393,15 +386,13 @@ fn iface_totals() -> Option<(u64, u64)> {
         let hdr_len = std::mem::size_of::<libc::if_msghdr>();
         while off + hdr_len <= buf.len() {
             // 每条路由消息都以 if_msghdr 开头：msglen(2) / version(1) / type(1) …
-            let hdr: libc::if_msghdr =
-                std::ptr::read_unaligned(buf.as_ptr().add(off).cast());
+            let hdr: libc::if_msghdr = std::ptr::read_unaligned(buf.as_ptr().add(off).cast());
             let msglen = hdr.ifm_msglen as usize;
             if msglen == 0 {
                 break;
             }
             if u16::from(hdr.ifm_type) == libc::RTM_IFINFO2 as u16 {
-                let msg: libc::if_msghdr2 =
-                    std::ptr::read_unaligned(buf.as_ptr().add(off).cast());
+                let msg: libc::if_msghdr2 = std::ptr::read_unaligned(buf.as_ptr().add(off).cast());
                 // 接口名：按索引反查（避免解析消息尾部的 sockaddr）
                 let mut name = [0 as libc::c_char; 16];
                 if libc::if_indextoname(msg.ifm_index.into(), name.as_mut_ptr()).is_null() {
@@ -692,8 +683,8 @@ fn curl_fail(code: Option<i32>, http: u16) -> Fail {
         Some(7) => Fail::Connect,
         Some(28) => Fail::Timeout,
         // TLS 各阶段错误（握手 / 证书 / 对端重置等）
-        Some(35) | Some(51) | Some(53) | Some(60) | Some(77) | Some(82) | Some(83)
-        | Some(90) | Some(91) => Fail::Tls,
+        Some(35) | Some(51) | Some(53) | Some(60) | Some(77) | Some(82) | Some(83) | Some(90)
+        | Some(91) => Fail::Tls,
         // 空响应 / 发送接收失败 / 传输中断——常见于连接被重置
         Some(52) | Some(55) | Some(56) | Some(18) | Some(23) => Fail::Reset,
         Some(c) => Fail::Other(c),

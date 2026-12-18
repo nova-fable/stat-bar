@@ -170,13 +170,12 @@ fn main() {
         cx.spawn(async move |cx| {
             while let Ok(cmd) = rx.recv().await {
                 match cmd {
-                    PanelCmd::Toggle => {
-                        let _ = cx.update(|app| app::toggle_panel(app));
-                    }
+                    PanelCmd::Toggle => cx.update(app::toggle_panel),
+                    PanelCmd::Open(view) => cx.update(|app| app::open_view(app, view)),
                     PanelCmd::Quit => {
                         // 统一退出清理：中止测速子进程 + 释放视图资源（明细枚举 / 温度线程）
                         app::shutdown_runtime();
-                        let _ = cx.update(|app| app.quit());
+                        cx.update(|app| app.quit());
                     }
                 }
             }

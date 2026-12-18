@@ -1,12 +1,12 @@
 //! 主视图：三张资源卡（点击进入对应详情视图）+ 底部操作行。
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::theme::Theme;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::Icon;
 use gpui_kit::{
-    Context, Div, InteractiveElement, IntoElement, ParentElement, Role, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, div, px, relative, rgb,
+    div, px, relative, rgb, Context, Div, InteractiveElement, IntoElement, ParentElement, Role,
+    SharedString, Stateful, StatefulInteractiveElement, Styled,
 };
 
 use super::{PanelView, Resource, View};
@@ -133,70 +133,76 @@ pub fn render(cx: &mut Context<PanelView>, theme: &Theme, s: &Snapshot) -> Div {
                 .flex()
                 .gap_2()
                 .child(
-                    card(cx, theme, "card-net", Resource::Network, tr("实时速率", "Live rate"))
-                        .flex_1()
-                        .min_w_0()
-                        // 底部两卡只有半宽：行内字号收到 12px + 两端截断，英文长数值不换行撑破
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .min_w_0()
-                                .text_size(px(12.))
-                                .child(super::net_row(
-                                    theme,
-                                    IconName::ArrowUp,
-                                    rgb(0xff9f0a).into(),
-                                    tr("发送", "Upload"),
-                                    if sampled {
-                                        fmt_speed(s.tx)
-                                    } else {
-                                        "—".into()
-                                    },
-                                ))
-                                .child(super::net_row(
-                                    theme,
-                                    IconName::ArrowDown,
-                                    rgb(0x64d2ff).into(),
-                                    tr("接收", "Download"),
-                                    if sampled {
-                                        fmt_speed(s.rx)
-                                    } else {
-                                        "—".into()
-                                    },
-                                ))
-                                // 本次运行累计收发（上行 tx 在前、下行 rx 在后）
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .min_w_0()
-                                        .pt_1()
-                                        .child(
-                                            div()
-                                                .text_size(px(11.))
-                                                .text_color(theme.muted_foreground)
-                                                .truncate()
-                                                .child(tr("本次运行累计", "Since launch")),
-                                        )
-                                        .child(cumulative_row(
-                                            theme,
-                                            IconName::ArrowUp,
-                                            rgb(0xff9f0a).into(),
-                                            s.tx_total,
-                                            sampled,
-                                        ))
-                                        .child(cumulative_row(
-                                            theme,
-                                            IconName::ArrowDown,
-                                            rgb(0x64d2ff).into(),
-                                            s.rx_total,
-                                            sampled,
-                                        )),
-                                ),
-                        ),
+                    card(
+                        cx,
+                        theme,
+                        "card-net",
+                        Resource::Network,
+                        tr("实时速率", "Live rate"),
+                    )
+                    .flex_1()
+                    .min_w_0()
+                    // 底部两卡只有半宽：行内字号收到 12px + 两端截断，英文长数值不换行撑破
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .child(super::net_row(
+                                theme,
+                                IconName::ArrowUp,
+                                rgb(0xff9f0a).into(),
+                                tr("发送", "Upload"),
+                                if sampled {
+                                    fmt_speed(s.tx)
+                                } else {
+                                    "—".into()
+                                },
+                            ))
+                            .child(super::net_row(
+                                theme,
+                                IconName::ArrowDown,
+                                rgb(0x64d2ff).into(),
+                                tr("接收", "Download"),
+                                if sampled {
+                                    fmt_speed(s.rx)
+                                } else {
+                                    "—".into()
+                                },
+                            ))
+                            // 本次运行累计收发（上行 tx 在前、下行 rx 在后）
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .min_w_0()
+                                    .pt_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(theme.muted_foreground)
+                                            .truncate()
+                                            .child(tr("本次运行累计", "Since launch")),
+                                    )
+                                    .child(cumulative_row(
+                                        theme,
+                                        IconName::ArrowUp,
+                                        rgb(0xff9f0a).into(),
+                                        s.tx_total,
+                                        sampled,
+                                    ))
+                                    .child(cumulative_row(
+                                        theme,
+                                        IconName::ArrowDown,
+                                        rgb(0x64d2ff).into(),
+                                        s.rx_total,
+                                        sampled,
+                                    )),
+                            ),
+                    ),
                 )
                 .child(
                     card(cx, theme, "card-disk", Resource::Disk, tr("读写", "I/O"))
@@ -281,7 +287,11 @@ fn battery_badge(theme: &Theme, p: PowerStatus) -> Div {
     } else if p.on_ac {
         (IconName::Plug, theme.info, tr("已接电源", "Plugged in"))
     } else if low {
-        (IconName::BatteryLow, theme.danger, tr("电量偏低", "Low battery"))
+        (
+            IconName::BatteryLow,
+            theme.danger,
+            tr("电量偏低", "Low battery"),
+        )
     } else {
         (
             IconName::Battery,

@@ -131,11 +131,9 @@ fn system_lang() -> Lang {
 #[cfg(target_os = "windows")]
 fn system_lang() -> Lang {
     static SYSTEM: OnceLock<Lang> = OnceLock::new();
-    *SYSTEM.get_or_init(|| {
-        match sys_locale::get_locale() {
-            Some(locale) if locale.to_lowercase().starts_with("zh") => Lang::Zh,
-            _ => Lang::En,
-        }
+    *SYSTEM.get_or_init(|| match sys_locale::get_locale() {
+        Some(locale) if locale.to_lowercase().starts_with("zh") => Lang::Zh,
+        _ => Lang::En,
     })
 }
 

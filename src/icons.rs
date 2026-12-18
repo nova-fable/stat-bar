@@ -9,19 +9,19 @@ use std::sync::{Arc, Mutex};
 use gpui_kit::RenderImage;
 
 #[cfg(target_os = "macos")]
-use std::ffi::c_void;
-#[cfg(target_os = "macos")]
-use std::ptr::NonNull;
-#[cfg(target_os = "macos")]
 use objc2::rc::Retained;
 #[cfg(target_os = "macos")]
 use objc2_app_kit::{NSImage, NSWorkspace};
 #[cfg(target_os = "macos")]
 use objc2_core_foundation::CFRetained;
 #[cfg(target_os = "macos")]
-use objc2_core_graphics::{CGColorSpace, CGLineCap, CGContext};
+use objc2_core_graphics::{CGColorSpace, CGContext, CGLineCap};
 #[cfg(target_os = "macos")]
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+#[cfg(target_os = "macos")]
+use std::ffi::c_void;
+#[cfg(target_os = "macos")]
+use std::ptr::NonNull;
 
 #[cfg(target_os = "macos")]
 use crate::status_item::cg_shim;
@@ -123,15 +123,12 @@ fn extract(pid: u32, exe: Option<&PathBuf>) -> Option<Arc<RenderImage>> {
             Some(exe_path) => app_bundle_of(exe_path).unwrap_or_else(|| exe_path.clone()),
             None => return None,
         };
-        let ns_img: Retained<NSImage> = ws.iconForFile(&NSString::from_str(&path_str(&icon_source)));
+        let ns_img: Retained<NSImage> =
+            ws.iconForFile(&NSString::from_str(&path_str(&icon_source)));
 
         // NSImage → CGImage（32pt 见方）
         let mut proposed = ns_rect_default();
-        let cg_retained = ns_img.CGImageForProposedRect_context_hints(
-            &mut proposed,
-            None,
-            None,
-        );
+        let cg_retained = ns_img.CGImageForProposedRect_context_hints(&mut proposed, None, None);
         let cg_retained = cg_retained?;
         let cg = &*cg_retained;
 
@@ -187,11 +184,7 @@ fn extract(pid: u32, exe: Option<&PathBuf>) -> Option<Arc<RenderImage>> {
 fn app_bundle_of(exe: &PathBuf) -> Option<PathBuf> {
     let mut found: Option<PathBuf> = None;
     for anc in exe.ancestors() {
-        if anc
-            .to_string_lossy()
-            .to_lowercase()
-            .ends_with(".app")
-        {
+        if anc.to_string_lossy().to_lowercase().ends_with(".app") {
             found = Some(anc.to_path_buf()); // 持续覆盖 → 最外层
         }
     }
@@ -220,9 +213,7 @@ fn extract(pid: u32, exe: Option<&PathBuf>) -> Option<Arc<RenderImage>> {
         CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
         BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
     };
-    use windows::Win32::UI::Shell::{
-        SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
-    };
+    use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
     use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
 
     let _ = pid;

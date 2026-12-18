@@ -5,10 +5,6 @@
 //! 带宽测试期间总网速卡切换为半圆仪表盘，显示测试过程中的实时速率。
 //! 状态由后台线程发布，本视图每次渲染克隆读取；测速进行中面板以更细粒度重绘。
 
-use gpui_kit::{
-    Context, Div, Hsla, ParentElement, PathBuilder, Point, SharedString, Styled, canvas, div, point,
-    px, rgb,
-};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::empty::{
@@ -18,6 +14,10 @@ use gpui_kit::component::progress::Progress;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::theme::Theme;
 use gpui_kit::component::{Disableable, Icon, Sizable};
+use gpui_kit::{
+    canvas, div, point, px, rgb, Context, Div, Hsla, ParentElement, PathBuilder, Point,
+    SharedString, Styled,
+};
 
 use super::detail::{caption, card_shell};
 use super::{PanelView, Resource, View};
@@ -58,9 +58,10 @@ pub fn render(cx: &mut Context<PanelView>, theme: &Theme) -> Div {
         .flex_col()
         .gap_3()
         .child(header(cx, theme))
-        .children(show_band_card(band_supported).then(|| {
-            band_card(cx, theme, &st, bw_running, tg_running)
-        }))
+        .children(
+            show_band_card(band_supported)
+                .then(|| band_card(cx, theme, &st, bw_running, tg_running)),
+        )
         .child(targets_card(cx, theme, &st, tg_running, bw_running))
 }
 
@@ -114,9 +115,9 @@ fn unsupported_state(theme: &Theme) -> Div {
 
 /// 头部：返回（回网络详情）+ 标题；右侧为速率单位切换（测速前后随时可切）
 fn header(cx: &mut Context<PanelView>, theme: &Theme) -> Div {
-    let unit_tabs = SpeedUnit::ALL.into_iter().map(|u| {
-        Tab::new().label(u.label()).aria_label(u.option_label())
-    });
+    let unit_tabs = SpeedUnit::ALL
+        .into_iter()
+        .map(|u| Tab::new().label(u.label()).aria_label(u.option_label()));
     div()
         .flex()
         .justify_between()
@@ -148,7 +149,11 @@ fn header(cx: &mut Context<PanelView>, theme: &Theme) -> Div {
                         .flex()
                         .gap_1()
                         .items_center()
-                        .child(Icon::new(IconName::Gauge).size(px(13.)).text_color(theme.primary))
+                        .child(
+                            Icon::new(IconName::Gauge)
+                                .size(px(13.))
+                                .text_color(theme.primary),
+                        )
                         .child(
                             div()
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
@@ -326,96 +331,99 @@ fn gauge(
                 .h(px(GAUGE_H))
                 // 画布：弧、刻度、指针
                 .child(
-                    canvas(|_, _, _| (), move |bounds, (), window, _| {
-                        let w = bounds.size.width.as_f32();
-                        let h = bounds.size.height.as_f32();
-                        let left = bounds.origin.x.as_f32();
-                        let top = bounds.origin.y.as_f32();
-                        // 圆心贴画布底边略上抬，留出指针根部
-                        let cx = left + w / 2.0;
-                        let cy = top + h - 4.0;
-                        let radius = (w / 2.0 - 14.0).min(h - 18.0);
-                        if radius <= 8.0 {
-                            return;
-                        }
-                        // 角度：π（左端）→ 2π（右端），上半圆
-                        let angle = |frac: f32| std::f32::consts::PI * (1.0 + frac);
-                        let at = |f: f32, r: f32| {
-                            let a = angle(f);
-                            point(px(cx + a.cos() * r), px(cy + a.sin() * r))
-                        };
-                        // 折线逼近圆弧（每 2% 一段，足够平滑）
-                        let arc = |f0: f32, f1: f32, r: f32| {
-                            let mut b = PathBuilder::stroke(px(8.));
-                            let steps = (((f1 - f0) * 50.0).ceil() as usize).max(1);
-                            b.move_to(at(f0, r));
-                            for i in 1..=steps {
-                                let f = f0 + (f1 - f0) * i as f32 / steps as f32;
-                                b.line_to(at(f, r));
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, _| {
+                            let w = bounds.size.width.as_f32();
+                            let h = bounds.size.height.as_f32();
+                            let left = bounds.origin.x.as_f32();
+                            let top = bounds.origin.y.as_f32();
+                            // 圆心贴画布底边略上抬，留出指针根部
+                            let cx = left + w / 2.0;
+                            let cy = top + h - 4.0;
+                            let radius = (w / 2.0 - 14.0).min(h - 18.0);
+                            if radius <= 8.0 {
+                                return;
                             }
-                            b
-                        };
-                        // 轨道（整条弧）+ 当前值弧
-                        if let Ok(p) = arc(0.0, 1.0, radius).build() {
-                            window.paint_path(p, track);
-                        }
-                        if frac > 0.001 {
-                            if let Ok(p) = arc(0.0, frac, radius).build() {
-                                window.paint_path(p, value_color);
-                            }
-                        }
-                        // 刻度：外圈短刻线，端点与中点加长
-                        for i in 0..GAUGE_TICKS {
-                            let f = i as f32 / (GAUGE_TICKS - 1) as f32;
-                            let major = i == 0 || i == GAUGE_TICKS - 1 || i == GAUGE_TICKS / 2;
-                            let (r0, r1) = if major {
-                                (radius + 4.0, radius + 10.0)
-                            } else {
-                                (radius + 5.0, radius + 8.0)
+                            // 角度：π（左端）→ 2π（右端），上半圆
+                            let angle = |frac: f32| std::f32::consts::PI * (1.0 + frac);
+                            let at = |f: f32, r: f32| {
+                                let a = angle(f);
+                                point(px(cx + a.cos() * r), px(cy + a.sin() * r))
                             };
-                            let mut b = PathBuilder::stroke(px(if major { 1.5 } else { 1.0 }));
-                            b.move_to(at(f, r0));
-                            b.line_to(at(f, r1));
-                            if let Ok(p) = b.build() {
-                                window.paint_path(p, peak_color);
+                            // 折线逼近圆弧（每 2% 一段，足够平滑）
+                            let arc = |f0: f32, f1: f32, r: f32| {
+                                let mut b = PathBuilder::stroke(px(8.));
+                                let steps = (((f1 - f0) * 50.0).ceil() as usize).max(1);
+                                b.move_to(at(f0, r));
+                                for i in 1..=steps {
+                                    let f = f0 + (f1 - f0) * i as f32 / steps as f32;
+                                    b.line_to(at(f, r));
+                                }
+                                b
+                            };
+                            // 轨道（整条弧）+ 当前值弧
+                            if let Ok(p) = arc(0.0, 1.0, radius).build() {
+                                window.paint_path(p, track);
                             }
-                        }
-                        // 峰值标记：轨道上的一道短线
-                        if peak_frac > 0.001 {
-                            let mut b = PathBuilder::stroke(px(2.5));
-                            b.move_to(at(peak_frac, radius - 6.0));
-                            b.line_to(at(peak_frac, radius + 4.0));
-                            if let Ok(p) = b.build() {
-                                window.paint_path(p, peak_color);
+                            if frac > 0.001 {
+                                if let Ok(p) = arc(0.0, frac, radius).build() {
+                                    window.paint_path(p, value_color);
+                                }
                             }
-                        }
-                        // 指针：从圆心底边指到当前值
-                        if has_data {
-                            let mut b = PathBuilder::stroke(px(2.0));
-                            b.move_to(point(px(cx), px(cy)));
-                            b.line_to(at(frac, radius - 10.0));
+                            // 刻度：外圈短刻线，端点与中点加长
+                            for i in 0..GAUGE_TICKS {
+                                let f = i as f32 / (GAUGE_TICKS - 1) as f32;
+                                let major = i == 0 || i == GAUGE_TICKS - 1 || i == GAUGE_TICKS / 2;
+                                let (r0, r1) = if major {
+                                    (radius + 4.0, radius + 10.0)
+                                } else {
+                                    (radius + 5.0, radius + 8.0)
+                                };
+                                let mut b = PathBuilder::stroke(px(if major { 1.5 } else { 1.0 }));
+                                b.move_to(at(f, r0));
+                                b.line_to(at(f, r1));
+                                if let Ok(p) = b.build() {
+                                    window.paint_path(p, peak_color);
+                                }
+                            }
+                            // 峰值标记：轨道上的一道短线
+                            if peak_frac > 0.001 {
+                                let mut b = PathBuilder::stroke(px(2.5));
+                                b.move_to(at(peak_frac, radius - 6.0));
+                                b.line_to(at(peak_frac, radius + 4.0));
+                                if let Ok(p) = b.build() {
+                                    window.paint_path(p, peak_color);
+                                }
+                            }
+                            // 指针：从圆心底边指到当前值
+                            if has_data {
+                                let mut b = PathBuilder::stroke(px(2.0));
+                                b.move_to(point(px(cx), px(cy)));
+                                b.line_to(at(frac, radius - 10.0));
+                                if let Ok(p) = b.build() {
+                                    window.paint_path(p, needle_color);
+                                }
+                            }
+                            // 圆心轴帽（小实心圆，多边形逼近）
+                            let mut b = PathBuilder::fill();
+                            let rr = 4.0;
+                            for i in 0..=12 {
+                                let a = std::f32::consts::TAU * i as f32 / 12.0;
+                                let p: Point<gpui_kit::Pixels> =
+                                    point(px(cx + a.cos() * rr), px(cy + a.sin() * rr));
+                                if i == 0 {
+                                    b.move_to(p);
+                                } else {
+                                    b.line_to(p);
+                                }
+                            }
+                            b.close();
                             if let Ok(p) = b.build() {
                                 window.paint_path(p, needle_color);
                             }
-                        }
-                        // 圆心轴帽（小实心圆，多边形逼近）
-                        let mut b = PathBuilder::fill();
-                        let rr = 4.0;
-                        for i in 0..=12 {
-                            let a = std::f32::consts::TAU * i as f32 / 12.0;
-                            let p: Point<gpui_kit::Pixels> =
-                                point(px(cx + a.cos() * rr), px(cy + a.sin() * rr));
-                            if i == 0 {
-                                b.move_to(p);
-                            } else {
-                                b.line_to(p);
-                            }
-                        }
-                        b.close();
-                        if let Ok(p) = b.build() {
-                            window.paint_path(p, needle_color);
-                        }
-                    })
+                        },
+                    )
                     .absolute()
                     .size_full(),
                 )
@@ -494,7 +502,10 @@ fn targets_card(
 fn target_row(theme: &Theme, zh: &'static str, en: &'static str, state: RowState) -> Div {
     let (value, color) = match state {
         RowState::Pending => (tr("等待", "Waiting").to_string(), theme.muted_foreground),
-        RowState::Running => (tr("测速中…", "Testing…").to_string(), theme.muted_foreground),
+        RowState::Running => (
+            tr("测速中…", "Testing…").to_string(),
+            theme.muted_foreground,
+        ),
         RowState::Done(m) => (
             format!("{} · {}", fmt::fmt_delay(m.ttfb_ms), fmt::fmt_rate(m.bps)),
             theme.foreground,
@@ -536,7 +547,10 @@ fn action_button(
     } else {
         (
             tr("开始测速", "Start test"),
-            tr("开始测速（关掉面板仍在后台进行）", "Start the test (keeps running if the panel closes)"),
+            tr(
+                "开始测速（关掉面板仍在后台进行）",
+                "Start the test (keeps running if the panel closes)",
+            ),
         )
     };
     let button = if running {
@@ -609,7 +623,12 @@ fn band_status(st: &nettest::State, running: bool) -> Status {
         let secs = st.started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
         // 明确告知后台语义：关掉面板不会中断，只有点「停止」才中止
         Status {
-            text: format!("{} · {}s · {}", tr("测速中", "Testing"), secs, tr("后台继续", "runs in background")),
+            text: format!(
+                "{} · {}s · {}",
+                tr("测速中", "Testing"),
+                secs,
+                tr("后台继续", "runs in background")
+            ),
             danger: false,
             progress: true,
         }
@@ -725,10 +744,7 @@ mod tests {
     /// 仅站点测速平台：标题使用站点测速，且不允许启动总带宽测试
     #[test]
     fn site_only_platform_title_and_start_guard() {
-        assert_eq!(
-            page_title(false),
-            tr("站点测速", "Site speed test")
-        );
+        assert_eq!(page_title(false), tr("站点测速", "Site speed test"));
         assert_eq!(page_title(true), tr("测速", "Speed test"));
         assert!(!kind_supported(Kind::Bandwidth, false));
         assert!(kind_supported(Kind::Targets, false));

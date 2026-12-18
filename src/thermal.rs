@@ -254,10 +254,7 @@ mod tests {
     fn reads_plausible_temperatures() {
         let t = read();
         for v in [t.cpu, t.disk].into_iter().flatten() {
-            assert!(
-                (0.0..=150.0).contains(&v),
-                "温度超出合理范围: {v}"
-            );
+            assert!((0.0..=150.0).contains(&v), "温度超出合理范围: {v}");
         }
         // 本机（Apple Silicon）实测可读到 CPU die 温度；读不到说明接口或分类失效
         assert!(t.cpu.is_some(), "未读到 CPU 温度，检查 HID 传感器分类");

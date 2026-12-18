@@ -20,8 +20,8 @@ use gpui_kit::component::theme::Theme;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::Icon;
 use gpui_kit::{
-    div, px, uniform_list, Context, Div, Entity, Hsla, InteractiveElement, IntoElement, ParentElement,
-    Role, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
+    div, px, uniform_list, Context, Div, Entity, Hsla, InteractiveElement, IntoElement,
+    ParentElement, Role, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
 };
 
 use super::{detail, PanelView, Resource};
@@ -164,8 +164,9 @@ impl ProcUi {
             return;
         }
         self.placeholder = placeholder.to_string();
-        self.search
-            .update(cx, |state, cx| state.set_placeholder(placeholder, window, cx));
+        self.search.update(cx, |state, cx| {
+            state.set_placeholder(placeholder, window, cx)
+        });
     }
 
     /// 切换视图 / 资源时清空选中与结束流程（搜索文本与排序保留）
@@ -347,7 +348,12 @@ fn group_identity(row: &DetailRow, platform: GroupPlatform) -> Option<(String, S
                     strip_app_suffix(&bundle).to_string(),
                 ));
             }
-            let name = row.exe.as_ref()?.file_name()?.to_string_lossy().into_owned();
+            let name = row
+                .exe
+                .as_ref()?
+                .file_name()?
+                .to_string_lossy()
+                .into_owned();
             if name.is_empty() {
                 return None;
             }
@@ -513,8 +519,7 @@ fn group_matches(group: &ProcGroup, rows: &[DetailRow], q: &str) -> bool {
     }
     group.members.iter().any(|&i| {
         let r = &rows[i];
-        r.full_name.to_lowercase().contains(q)
-            || r.pid.is_some_and(|p| p.to_string().contains(q))
+        r.full_name.to_lowercase().contains(q) || r.pid.is_some_and(|p| p.to_string().contains(q))
     })
 }
 
@@ -556,11 +561,7 @@ pub fn visible_groups(
             g
         })
         .collect();
-    groups.sort_by(|a, b| {
-        b.pinned
-            .cmp(&a.pinned)
-            .then_with(|| cmp_groups(sort, a, b))
-    });
+    groups.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| cmp_groups(sort, a, b)));
     groups
 }
 
@@ -735,9 +736,11 @@ pub(super) fn list_card(
                 .children((!is_adapter_list).then(|| {
                     TabBar::new("proc-list-mode")
                         .segmented()
-                        .children(ListMode::ALL.iter().map(|m| {
-                            Tab::new().label(m.label()).aria_label(m.label())
-                        }))
+                        .children(
+                            ListMode::ALL
+                                .iter()
+                                .map(|m| Tab::new().label(m.label()).aria_label(m.label())),
+                        )
                         .selected_index(mode.index())
                         .on_click(cx.listener(|this, ix: &usize, _, cx| {
                             this.set_list_mode(ListMode::from_index(*ix), cx);
@@ -960,13 +963,7 @@ pub(super) fn list_card(
         }
     }
 
-    card.child(action_bar(
-        cx,
-        theme,
-        ui,
-        rows.as_ref(),
-        &pinned_list,
-    ))
+    card.child(action_bar(cx, theme, ui, rows.as_ref(), &pinned_list))
 }
 
 /// 列表行图标：pid 为空的行（网卡明细）用资源语义图标，进程行用应用图标
@@ -1008,9 +1005,9 @@ fn empty_state(resource: Resource, is_adapter_list: bool) -> Div {
         }
     };
     div().py_3().child(
-        Empty::new().p_3().header(
-            EmptyHeader::new().title(EmptyTitle::new().child(SharedString::from(text))),
-        ),
+        Empty::new()
+            .p_3()
+            .header(EmptyHeader::new().title(EmptyTitle::new().child(SharedString::from(text)))),
     )
 }
 
@@ -1193,7 +1190,10 @@ fn group_row(
         "{} · ×{count} · {} · {}",
         group.label,
         display_value,
-        tr("点击展开 / 折叠子进程", "Click to expand / collapse processes")
+        tr(
+            "点击展开 / 折叠子进程",
+            "Click to expand / collapse processes"
+        )
     ));
     let aria = SharedString::from(format!("{} ×{count} {}", group.label, display_value));
     let key = group.key.clone();
@@ -1261,32 +1261,29 @@ fn group_row(
                 .text_color(fg)
                 .child(SharedString::from(display_value)),
         );
-    let children = div().flex().flex_col().children(
-        group
-            .members
-            .iter()
-            .enumerate()
-            .map(|(ci, &row_ix)| {
-                let row = &rows[row_ix];
-                let selected = row.pid.is_some() && row.pid == selected_pid;
-                let member_pinned = !pinned_list.is_empty()
-                    && is_pinned_lc(&row.full_name.to_lowercase(), pinned_list);
-                div().pl(px(14.)).child(proc_row(
-                    fg,
-                    muted,
-                    sel_bg,
-                    hover_bg,
-                    star_color,
-                    view,
-                    row,
-                    SharedString::from(format!("proc-row-g{gi}-{ci}")),
-                    selected,
-                    member_pinned,
-                    uptime_mode,
-                    row_icon,
-                ))
-            }),
-    );
+    let children = div()
+        .flex()
+        .flex_col()
+        .children(group.members.iter().enumerate().map(|(ci, &row_ix)| {
+            let row = &rows[row_ix];
+            let selected = row.pid.is_some() && row.pid == selected_pid;
+            let member_pinned =
+                !pinned_list.is_empty() && is_pinned_lc(&row.full_name.to_lowercase(), pinned_list);
+            div().pl(px(14.)).child(proc_row(
+                fg,
+                muted,
+                sel_bg,
+                hover_bg,
+                star_color,
+                view,
+                row,
+                SharedString::from(format!("proc-row-g{gi}-{ci}")),
+                selected,
+                member_pinned,
+                uptime_mode,
+                row_icon,
+            ))
+        }));
     Collapsible::new()
         .open(open)
         .motion_id(SharedString::from(format!("group-reveal-{}", group.key)))
@@ -1390,9 +1387,11 @@ fn action_bar(
                                 .ghost()
                                 .compact()
                                 .label(tr("取消", "Cancel"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.kill_set(KillStage::Idle, cx)
-                                })),
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.kill_set(KillStage::Idle, cx)
+                                    }),
+                                ),
                         )
                         .child(
                             Button::new("proc-confirm")
@@ -1731,8 +1730,18 @@ mod tests {
     #[test]
     fn aggregate_sums_memory_and_formats_value() {
         let rows = vec![
-            row_with_exe("app", 1, Some("/Applications/App.app/Contents/MacOS/App"), 2.0 * GB),
-            row_with_exe("app", 2, Some("/Applications/App.app/Contents/MacOS/App"), 0.5 * GB),
+            row_with_exe(
+                "app",
+                1,
+                Some("/Applications/App.app/Contents/MacOS/App"),
+                2.0 * GB,
+            ),
+            row_with_exe(
+                "app",
+                2,
+                Some("/Applications/App.app/Contents/MacOS/App"),
+                0.5 * GB,
+            ),
         ];
         let groups = visible_groups(
             &rows,

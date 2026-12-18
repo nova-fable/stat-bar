@@ -24,6 +24,7 @@ use crate::fmt::fmt_speed;
 use crate::i18n::{tr, Lang};
 use crate::prefs::{self, StatusKind};
 use crate::sampler;
+use crate::ui::{Resource, View};
 
 /// 托盘图标缓冲边长（32pt @2x，由系统按 DPI 缩到托盘位图尺寸）
 const ICON_PX: u32 = 64;
@@ -37,7 +38,7 @@ thread_local! {
     /// TrayIcon 在 Windows 上非 Send（内部 Rc），只在主线程访问（setup/refresh 均在主线程）。
     static TRAY: RefCell<Option<TrayIcon>> = const { RefCell::new(None) };
     /// 菜单项句柄（语言切换时 set_text 原地更新，无需重建菜单）
-    static MENU_ITEMS: RefCell<Option<(MenuItem, MenuItem)>> = const { RefCell::new(None) };
+    static MENU_ITEMS: RefCell<Option<MenuHandles>> = const { RefCell::new(None) };
     /// 上次刷新菜单文案时的语言
     static MENU_LANG: RefCell<Option<Lang>> = const { RefCell::new(None) };
     /// 上次设置的 tooltip 文案（相同则跳过 set_tooltip）
@@ -81,22 +82,64 @@ pub fn last_icon_rect() -> Option<(f64, f64, f64, f64)> {
     *LAST_ICON_RECT.lock().unwrap()
 }
 
+/// 托盘菜单项句柄（语言切换时原地 set_text）
+struct MenuHandles {
+    toggle: MenuItem,
+    cpu: MenuItem,
+    mem: MenuItem,
+    net: MenuItem,
+    disk: MenuItem,
+    settings: MenuItem,
+    quit: MenuItem,
+}
+
+/// 菜单文案（随语言切换刷新）
+struct MenuTexts {
+    toggle: &'static str,
+    cpu: &'static str,
+    mem: &'static str,
+    net: &'static str,
+    disk: &'static str,
+    settings: &'static str,
+    quit: &'static str,
+}
+
 /// 创建托盘 + 注册点击/菜单桥接（主装配调用一次，必须在主线程）
 pub fn setup(_t0: Instant) {
     let menu = Menu::new();
-    let (show_text, quit_text) = menu_texts();
-    let show_item = MenuItem::with_id("show-panel", show_text, true, None);
-    let quit_item = MenuItem::with_id("quit", quit_text, true, None);
-    if let Err(e) = menu.append_items(&[&show_item, &quit_item]) {
+    let text = menu_texts();
+    let toggle = MenuItem::with_id("show-panel", text.toggle, true, None);
+    let cpu = MenuItem::with_id("open-cpu", text.cpu, true, None);
+    let mem = MenuItem::with_id("open-mem", text.mem, true, None);
+    let net = MenuItem::with_id("open-net", text.net, true, None);
+    let disk = MenuItem::with_id("open-disk", text.disk, true, None);
+    let settings = MenuItem::with_id("open-settings", text.settings, true, None);
+    let quit = MenuItem::with_id("quit", text.quit, true, None);
+    if let Err(e) = menu.append_items(&[&toggle, &cpu, &mem, &net, &disk, &settings, &quit]) {
         eprintln!("[statbar] 托盘菜单创建失败: {e}");
     }
-    MENU_ITEMS.with(|cell| *cell.borrow_mut() = Some((show_item, quit_item)));
+    MENU_ITEMS.with(|cell| {
+        *cell.borrow_mut() = Some(MenuHandles {
+            toggle,
+            cpu,
+            mem,
+            net,
+            disk,
+            settings,
+            quit,
+        });
+    });
     MENU_LANG.with(|cell| *cell.borrow_mut() = Some(crate::i18n::lang()));
 
     // 菜单事件 → 指令通道（muda 的 handler 是 Arc<dyn Fn + Send + Sync>）
     MenuEvent::set_event_handler(Some(Arc::new(move |ev: MenuEvent| {
         let cmd = match ev.id.0.as_str() {
             "show-panel" => Some(PanelCmd::Toggle),
+            "open-cpu" => Some(PanelCmd::Open(View::Detail(Resource::Cpu))),
+            "open-mem" => Some(PanelCmd::Open(View::Detail(Resource::Memory))),
+            "open-net" => Some(PanelCmd::Open(View::Detail(Resource::Network))),
+            "open-disk" => Some(PanelCmd::Open(View::Detail(Resource::Disk))),
+            "open-settings" => Some(PanelCmd::Open(View::Settings)),
             "quit" => Some(PanelCmd::Quit),
             _ => None,
         };
@@ -151,12 +194,18 @@ pub fn setup(_t0: Instant) {
     TRAY.with(|cell| *cell.borrow_mut() = Some(tray));
 }
 
-/// 菜单文案（随语言切换刷新）：左键/图标本身是切换面板，「显示/隐藏」与行为一致
-fn menu_texts() -> (&'static str, &'static str) {
-    (
-        tr("显示/隐藏面板", "Show / Hide Panel"),
-        tr("退出", "Quit"),
-    )
+/// 菜单文案（随语言切换刷新）：左键/图标本身是切换面板，「显示/隐藏」与行为一致；
+/// 其余菜单项按视图直接打开面板（与设置页 / 详情页入口一致）
+fn menu_texts() -> MenuTexts {
+    MenuTexts {
+        toggle: tr("显示/隐藏面板", "Show / Hide Panel"),
+        cpu: tr("CPU 详情", "CPU details"),
+        mem: tr("内存详情", "Memory details"),
+        net: tr("网络详情", "Network details"),
+        disk: tr("磁盘详情", "Disk details"),
+        settings: tr("设置", "Settings"),
+        quit: tr("退出", "Quit"),
+    }
 }
 
 /// 语言变化时原地刷新托盘菜单项文本（无变化直接返回）
@@ -174,11 +223,16 @@ fn refresh_menu_lang() {
     if !changed {
         return;
     }
-    let (show, quit) = menu_texts();
+    let text = menu_texts();
     MENU_ITEMS.with(|cell| {
-        if let Some((show_item, quit_item)) = cell.borrow().as_ref() {
-            show_item.set_text(show);
-            quit_item.set_text(quit);
+        if let Some(items) = cell.borrow().as_ref() {
+            items.toggle.set_text(text.toggle);
+            items.cpu.set_text(text.cpu);
+            items.mem.set_text(text.mem);
+            items.net.set_text(text.net);
+            items.disk.set_text(text.disk);
+            items.settings.set_text(text.settings);
+            items.quit.set_text(text.quit);
         }
     });
 }
@@ -237,7 +291,7 @@ pub fn notify(title: &str, body: &str) {
         copy_utf16(&mut nid.szInfoTitle, title);
         copy_utf16(&mut nid.szInfo, body);
         // SAFETY: nid 在调用期间有效；字段均为定长缓冲内的 UTF-16，hWnd 来自仍存活的托盘窗口
-        unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+        let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
     });
 }
 
@@ -249,23 +303,31 @@ fn copy_utf16(dst: &mut [u16], s: &str) {
     }
 }
 
-/// tooltip：按设置勾选的显示项拼接（单行，Windows 托盘 tooltip 有长度上限）
+/// tooltip：按设置勾选的显示项拼接（单行，Windows 托盘 tooltip 有长度上限）。
+/// 文字项（CpuText / MemText）与对应图形项共用同一数值，合并去重只输出一次。
 fn tooltip_text(snap: &sampler::Snapshot) -> String {
-    let parts: Vec<String> = prefs::status_items()
-        .enabled()
-        .map(|k| match k {
-            StatusKind::Cpu => format!("CPU {:.0}%", snap.cpu),
-            StatusKind::Mem => format!("{} {:.0}%", tr("内存", "Memory"), snap.mem_pct),
-            // 读数顺序跨平台统一：上行(tx)在前、下行(rx)在后；磁盘读在前、写在后
-            StatusKind::Net => format!("↑{} ↓{}", fmt_speed(snap.tx), fmt_speed(snap.rx)),
-            StatusKind::Disk => format!(
-                "{} ↓{} ↑{}",
-                tr("磁盘", "Disk"),
-                fmt_speed(snap.disk_read),
-                fmt_speed(snap.disk_write)
-            ),
-        })
-        .collect();
+    let items = prefs::status_items();
+    let mut parts: Vec<String> = Vec::new();
+    if items.has(StatusKind::Cpu) || items.has(StatusKind::CpuText) {
+        parts.push(format!("CPU {:.0}%", snap.cpu));
+    }
+    if items.has(StatusKind::Mem) || items.has(StatusKind::MemText) {
+        parts.push(format!("{} {:.0}%", tr("内存", "Memory"), snap.mem_pct));
+    }
+    // 读数顺序跨平台统一：上行(tx)在前、下行(rx)在后；磁盘读在前、写在后
+    if items.has(StatusKind::Net) {
+        parts.push(format!("↑{} ↓{}", fmt_speed(snap.tx), fmt_speed(snap.rx)));
+    }
+    if items.has(StatusKind::Disk) {
+        parts.push(format!(
+            "{} {} {} {} {}",
+            tr("磁盘", "Disk"),
+            tr("读", "R"),
+            fmt_speed(snap.disk_read),
+            tr("写", "W"),
+            fmt_speed(snap.disk_write)
+        ));
+    }
     format!("StatBar  {}", parts.join(" · "))
 }
 
@@ -291,40 +353,32 @@ fn tray_icon_image(cpu: &[f32], snap: &sampler::Snapshot) -> Option<tray_icon::I
         }
         guard.fill(0);
         {
-        let buf: &mut [u8] = guard.as_mut_slice();
+            let buf: &mut [u8] = guard.as_mut_slice();
 
-        // ---- 上半：CPU 迷你趋势框 + 折线 ----
-        let (top, bottom, left, right) = (6, 34, 2, ICON_PX as i32 - 3);
-        rect_frame(buf, left, top, right, bottom, FRAME);
-        polyline(
-            buf,
-            cpu,
-            left + 2,
-            right - 2,
-            top + 2,
-            bottom - 2,
-            CPU_LINE,
-        );
+            // ---- 上半：CPU 迷你趋势框 + 折线 ----
+            let (top, bottom, left, right) = (6, 34, 2, ICON_PX as i32 - 3);
+            rect_frame(buf, left, top, right, bottom, FRAME);
+            polyline(buf, cpu, left + 2, right - 2, top + 2, bottom - 2, CPU_LINE);
 
-        // ---- 下半：内存横向堆叠条（自左向右 内核/提交/分页池/可用）----
-        let (bar_top, bar_bottom) = (42, 58);
-        rect_frame(buf, left, bar_top, right, bar_bottom, FRAME);
-        let total = snap.mem_total_gb.max(0.001);
-        let inner_w = (right - 2) - (left + 2); // 内宽
-        let segs = [
-            (snap.wired_gb / total, WIRED),
-            (snap.active_gb / total, ACTIVE),
-            (snap.compressed_gb / total, COMPRESSED),
-            (snap.avail_gb / total, AVAIL),
-        ];
-        let mut x = left + 2;
-        for (frac, color) in segs {
-            let w = ((frac as f64).clamp(0.0, 1.0) * inner_w as f64).round() as i32;
-            if w > 0 {
-                fill_rect(buf, x, bar_top + 2, x + w, bar_bottom - 2, color);
+            // ---- 下半：内存横向堆叠条（自左向右 内核/提交/分页池/可用）----
+            let (bar_top, bar_bottom) = (42, 58);
+            rect_frame(buf, left, bar_top, right, bar_bottom, FRAME);
+            let total = snap.mem_total_gb.max(0.001);
+            let inner_w = (right - 2) - (left + 2); // 内宽
+            let segs = [
+                (snap.wired_gb / total, WIRED),
+                (snap.active_gb / total, ACTIVE),
+                (snap.compressed_gb / total, COMPRESSED),
+                (snap.avail_gb / total, AVAIL),
+            ];
+            let mut x = left + 2;
+            for (frac, color) in segs {
+                let w = ((frac as f64).clamp(0.0, 1.0) * inner_w as f64).round() as i32;
+                if w > 0 {
+                    fill_rect(buf, x, bar_top + 2, x + w, bar_bottom - 2, color);
+                }
+                x += w;
             }
-            x += w;
-        }
         }
         guard.clone()
     });
@@ -372,15 +426,7 @@ fn rect_frame(buf: &mut [u8], x0: i32, y0: i32, x1: i32, y1: i32, c: [u8; 4]) {
 }
 
 /// 折线（Bresenham，2px 粗）：数据值 0..100 映射到 [ytop, ybot]
-fn polyline(
-    buf: &mut [u8],
-    data: &[f32],
-    x0: i32,
-    x1: i32,
-    ytop: i32,
-    ybot: i32,
-    c: [u8; 4],
-) {
+fn polyline(buf: &mut [u8], data: &[f32], x0: i32, x1: i32, ytop: i32, ybot: i32, c: [u8; 4]) {
     let n = data.len();
     if n < 2 {
         return;

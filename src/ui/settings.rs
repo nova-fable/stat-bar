@@ -6,25 +6,23 @@ use std::cmp::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::Icon;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::slider::{Slider, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::theme::Theme;
 use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable;
 use gpui_kit::{
-    App, Context, Div, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px, rgb,
+    div, px, rgb, App, Context, Div, InteractiveElement, IntoElement, ParentElement, Role,
+    SharedString, StatefulInteractiveElement, Styled, Window,
 };
 
-use super::{
-    PanelSkin, PanelView, SKIN_DARK_END, SKIN_PRESETS, ThemeChoice, View, card_shell,
-};
+use super::{card_shell, PanelSkin, PanelView, ThemeChoice, View, SKIN_DARK_END, SKIN_PRESETS};
 use crate::app;
 use crate::fmt::{self, SpeedUnit};
-use crate::i18n::{self, Lang, LangChoice, tr};
+use crate::i18n::{self, tr, Lang, LangChoice};
 use crate::prefs::{self, StatusKind};
 use crate::sampler::PowerStatus;
 use crate::{alert, autostart, platform, sampler};
@@ -226,13 +224,15 @@ pub fn render(
                         .flex()
                         .justify_between()
                         .items_center()
-                        .child(div().text_color(theme.foreground).child(tr("主题", "Theme")))
+                        .child(
+                            div()
+                                .text_color(theme.foreground)
+                                .child(tr("主题", "Theme")),
+                        )
                         .child(
                             TabBar::new("theme-choice")
                                 .segmented()
-                                .children(labeled_tabs(
-                                    ThemeChoice::ALL.iter().map(|c| c.label()),
-                                ))
+                                .children(labeled_tabs(ThemeChoice::ALL.iter().map(|c| c.label())))
                                 .selected_index(choice.index())
                                 .on_click(cx.listener(|_, ix, window, cx| {
                                     super::set_theme_choice(
@@ -250,13 +250,15 @@ pub fn render(
                         .flex()
                         .justify_between()
                         .items_center()
-                        .child(div().text_color(theme.foreground).child(tr("语言", "Language")))
+                        .child(
+                            div()
+                                .text_color(theme.foreground)
+                                .child(tr("语言", "Language")),
+                        )
                         .child(
                             TabBar::new("lang-choice")
                                 .segmented()
-                                .children(labeled_tabs(
-                                    LangChoice::ALL.iter().map(|c| c.label()),
-                                ))
+                                .children(labeled_tabs(LangChoice::ALL.iter().map(|c| c.label())))
                                 .selected_index(i18n::choice().index())
                                 .on_click(cx.listener(|_, ix, _, cx| {
                                     i18n::set_choice(LangChoice::from_index(*ix));
@@ -270,21 +272,31 @@ pub fn render(
                         .flex()
                         .justify_between()
                         .items_center()
-                        .child(div().text_color(theme.foreground).child(tr("底色", "Base color")))
-                        .child(div().flex().gap_1().items_center().children(
-                            SKIN_PRESETS
-                                .iter()
-                                .enumerate()
-                                .filter(|(ix, _)| (*ix >= SKIN_DARK_END) == light_mode)
-                                .map(|(ix, base)| swatch(cx, ix, base, &skin, theme)),
-                        )),
+                        .child(
+                            div()
+                                .text_color(theme.foreground)
+                                .child(tr("底色", "Base color")),
+                        )
+                        .child(
+                            div().flex().gap_1().items_center().children(
+                                SKIN_PRESETS
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(ix, _)| (*ix >= SKIN_DARK_END) == light_mode)
+                                    .map(|(ix, base)| swatch(cx, ix, base, &skin, theme)),
+                            ),
+                        ),
                 )
                 .child(
                     div()
                         .flex()
                         .justify_between()
                         .items_center()
-                        .child(div().text_color(theme.foreground).child(tr("透明度", "Opacity")))
+                        .child(
+                            div()
+                                .text_color(theme.foreground)
+                                .child(tr("透明度", "Opacity")),
+                        )
                         .child(
                             div()
                                 .flex()
@@ -341,8 +353,16 @@ pub fn render(
         .child(
             card_shell(theme)
                 .child(section_title(theme, tr("框架信息", "Frameworks")))
-                .child(kv_row(theme, tr("界面框架", "UI framework"), "GPUI · gpui-kit 0.10".into()))
-                .child(kv_row(theme, tr("系统采样", "Sampling"), "sysinfo 0.33".into()))
+                .child(kv_row(
+                    theme,
+                    tr("界面框架", "UI framework"),
+                    "GPUI · gpui-kit 0.10".into(),
+                ))
+                .child(kv_row(
+                    theme,
+                    tr("系统采样", "Sampling"),
+                    "sysinfo 0.33".into(),
+                ))
                 .child(kv_row(theme, tr("原生绑定", "Bindings"), bindings.into()))
                 .child(kv_row(theme, tr("渲染后端", "Renderer"), renderer.into())),
         )
@@ -356,17 +376,33 @@ pub fn render(
                     tr("版本", "Version"),
                     format!("v{}", env!("CARGO_PKG_VERSION")),
                 ))
-                .child(kv_link_row(theme, "author", tr("开发者", "Developer"), AUTHOR, AUTHOR_URL))
-                .child(kv_link_row(theme, "repo", tr("仓库", "Repository"), REPO_URL, REPO_URL))
-                .child(kv_link_row(theme, "license", tr("协议", "License"), LICENSE, LICENSE_URL)),
+                .child(kv_link_row(
+                    theme,
+                    "author",
+                    tr("开发者", "Developer"),
+                    AUTHOR,
+                    AUTHOR_URL,
+                ))
+                .child(kv_link_row(
+                    theme,
+                    "repo",
+                    tr("仓库", "Repository"),
+                    REPO_URL,
+                    REPO_URL,
+                ))
+                .child(kv_link_row(
+                    theme,
+                    "license",
+                    tr("协议", "License"),
+                    LICENSE,
+                    LICENSE_URL,
+                )),
         )
 }
 
 /// 给分段控件生成带无障碍名称的 Tab（可见标签即无障碍名）
 fn labeled_tabs(labels: impl Iterator<Item = &'static str>) -> Vec<Tab> {
-    labels
-        .map(|l| Tab::new().label(l).aria_label(l))
-        .collect()
+    labels.map(|l| Tab::new().label(l).aria_label(l)).collect()
 }
 
 /// 颜色预设色块：选中用主题前景色描边 + 对勾标记，点击切换面板底色并持久化
@@ -413,13 +449,11 @@ fn swatch(
         .rounded(px(5.))
         .bg(color)
         .border_color(border_color)
-        .children(
-            selected.then(|| {
-                Icon::new(IconName::Check)
-                    .size(px(12.))
-                    .text_color(check_color)
-            }),
-        );
+        .children(selected.then(|| {
+            Icon::new(IconName::Check)
+                .size(px(12.))
+                .text_color(check_color)
+        }));
     if selected {
         sw.border_2()
     } else {
@@ -538,7 +572,10 @@ fn monitoring_card(cx: &mut Context<PanelView>, theme: &Theme) -> impl IntoEleme
     let items = prefs::status_items();
     let (autostart_on, autostart_failed) = cached_autostart();
     let mut card = card_shell(theme)
-        .child(section_title(theme, tr("监控与提醒", "Monitoring & alerts")))
+        .child(section_title(
+            theme,
+            tr("监控与提醒", "Monitoring & alerts"),
+        ))
         .child(card_caption(
             theme,
             tr(
@@ -567,7 +604,11 @@ fn monitoring_card(cx: &mut Context<PanelView>, theme: &Theme) -> impl IntoEleme
             .flex()
             .justify_between()
             .items_center()
-            .child(div().text_color(theme.foreground).child(tr("趋势窗口", "Trend window")))
+            .child(
+                div()
+                    .text_color(theme.foreground)
+                    .child(tr("趋势窗口", "Trend window")),
+            )
             .child(
                 TabBar::new("hist-window")
                     .segmented()
@@ -957,10 +998,8 @@ fn relative_time_text(now_secs: u64, ts_secs: u64) -> String {
     match delta {
         0..=5 => tr("刚刚", "just now").to_string(),
         6..=59 => tr("{n} 秒前", "{n} s ago").replace("{n}", &delta.to_string()),
-        60..=3599 => tr("{n} 分钟前", "{n} min ago")
-            .replace("{n}", &(delta / 60).to_string()),
-        3600..=86_399 => tr("{n} 小时前", "{n} h ago")
-            .replace("{n}", &(delta / 3600).to_string()),
+        60..=3599 => tr("{n} 分钟前", "{n} min ago").replace("{n}", &(delta / 60).to_string()),
+        3600..=86_399 => tr("{n} 小时前", "{n} h ago").replace("{n}", &(delta / 3600).to_string()),
         _ => tr("{n} 天前", "{n} d ago").replace("{n}", &(delta / 86_400).to_string()),
     }
 }
@@ -1023,8 +1062,7 @@ fn system_info_card(cx: &mut Context<PanelView>, theme: &Theme, os: &str) -> Div
         .child(kv_row(
             theme,
             tr("运行时长", "Uptime"),
-            info.uptime_secs
-                .map_or_else(|| "—".into(), fmt::fmt_uptime),
+            info.uptime_secs.map_or_else(|| "—".into(), fmt::fmt_uptime),
         ))
         .child(kv_row(theme, tr("系统", "OS"), os.to_string()));
     // 电池 / 电源状态：无电池（台式机）或读不到时为 None，不显示该行
@@ -1108,7 +1146,10 @@ mod tests {
 
     #[test]
     fn option_labels_format_percent_and_seconds() {
-        assert_eq!(percent_labels(&CPU_PCT_OPTIONS), ["70%", "80%", "90%", "95%"]);
+        assert_eq!(
+            percent_labels(&CPU_PCT_OPTIONS),
+            ["70%", "80%", "90%", "95%"]
+        );
         assert_eq!(
             percent_labels(&DISK_LOW_OPTIONS),
             ["5%", "10%", "15%", "20%"]
@@ -1117,7 +1158,10 @@ mod tests {
             secs_labels(&CPU_SUSTAIN_OPTIONS),
             ["30s", "60s", "120s", "300s"]
         );
-        assert_eq!(secs_labels(&MEM_SUSTAIN_OPTIONS), ["4s", "10s", "30s", "60s"]);
+        assert_eq!(
+            secs_labels(&MEM_SUSTAIN_OPTIONS),
+            ["4s", "10s", "30s", "60s"]
+        );
         assert_eq!(
             secs_labels(&COOLDOWN_OPTIONS),
             ["60s", "150s", "300s", "600s"]
@@ -1129,10 +1173,22 @@ mod tests {
         let now = 1_000_000;
         assert_eq!(relative_time_text(now, 0), "—");
         assert_eq!(relative_time_text(now, now - 2), tr("刚刚", "just now"));
-        assert_eq!(relative_time_text(now, now - 30), tr("{n} 秒前", "{n} s ago").replace("{n}", "30"));
-        assert_eq!(relative_time_text(now, now - 180), tr("{n} 分钟前", "{n} min ago").replace("{n}", "3"));
-        assert_eq!(relative_time_text(now, now - 7200), tr("{n} 小时前", "{n} h ago").replace("{n}", "2"));
-        assert_eq!(relative_time_text(now, now - 172_800), tr("{n} 天前", "{n} d ago").replace("{n}", "2"));
+        assert_eq!(
+            relative_time_text(now, now - 30),
+            tr("{n} 秒前", "{n} s ago").replace("{n}", "30")
+        );
+        assert_eq!(
+            relative_time_text(now, now - 180),
+            tr("{n} 分钟前", "{n} min ago").replace("{n}", "3")
+        );
+        assert_eq!(
+            relative_time_text(now, now - 7200),
+            tr("{n} 小时前", "{n} h ago").replace("{n}", "2")
+        );
+        assert_eq!(
+            relative_time_text(now, now - 172_800),
+            tr("{n} 天前", "{n} d ago").replace("{n}", "2")
+        );
         // 时钟回拨（未来时间戳）按刚刚处理，不 panic
         assert_eq!(relative_time_text(now, now + 100), tr("刚刚", "just now"));
     }
@@ -1144,9 +1200,35 @@ mod tests {
         assert_eq!(fmt_mem_total(None), "—");
         assert_eq!(fmt_mem_total(Some(0)), "—");
         assert_eq!(fmt_mem_total(Some(16 * 1024 * 1024 * 1024)), "16.0 GB");
-        assert_eq!(power_text(PowerStatus { percent: None, charging: true, on_ac: true }), tr("充电中", "Charging"));
-        assert_eq!(power_text(PowerStatus { percent: None, charging: false, on_ac: true }), tr("接通电源", "On AC power"));
-        assert_eq!(power_text(PowerStatus { percent: None, charging: false, on_ac: false }), tr("使用电池", "On battery"));
-        assert!(power_text(PowerStatus { percent: Some(87.5), charging: true, on_ac: true }).contains("88%"));
+        assert_eq!(
+            power_text(PowerStatus {
+                percent: None,
+                charging: true,
+                on_ac: true
+            }),
+            tr("充电中", "Charging")
+        );
+        assert_eq!(
+            power_text(PowerStatus {
+                percent: None,
+                charging: false,
+                on_ac: true
+            }),
+            tr("接通电源", "On AC power")
+        );
+        assert_eq!(
+            power_text(PowerStatus {
+                percent: None,
+                charging: false,
+                on_ac: false
+            }),
+            tr("使用电池", "On battery")
+        );
+        assert!(power_text(PowerStatus {
+            percent: Some(87.5),
+            charging: true,
+            on_ac: true
+        })
+        .contains("88%"));
     }
 }

@@ -130,7 +130,9 @@ pub fn cpu_model() -> Option<String> {
     };
     if rc != ERROR_SUCCESS || bytes == 0 {
         // SAFETY: key 由 RegOpenKeyExW 成功返回，未重复关闭
-        unsafe { let _ = RegCloseKey(key); };
+        unsafe {
+            let _ = RegCloseKey(key);
+        };
         return None;
     }
     let mut buf = vec![0u8; bytes as usize];
@@ -148,7 +150,9 @@ pub fn cpu_model() -> Option<String> {
         )
     };
     // SAFETY: key 尚未关闭，此处关闭一次
-    unsafe { let _ = RegCloseKey(key); };
+    unsafe {
+        let _ = RegCloseKey(key);
+    };
     if rc != ERROR_SUCCESS || ty != REG_SZ {
         return None;
     }
@@ -200,7 +204,7 @@ pub fn uptime_secs() -> Option<u64> {
 #[cfg(target_os = "macos")]
 pub fn open_url(url: &str) {
     use objc2_app_kit::NSWorkspace;
-    use objc2_foundation::{NSURL, NSString};
+    use objc2_foundation::{NSString, NSURL};
     if let Some(nsurl) = NSURL::URLWithString(&NSString::from_str(url)) {
         NSWorkspace::sharedWorkspace().openURL(&nsurl);
     }

@@ -10,15 +10,19 @@ use std::sync::Mutex;
 use crate::alert::AlertConfig;
 use crate::fmt::SpeedUnit;
 use crate::i18n::{tr, LangChoice};
-use crate::ui::{PanelSkin, ThemeChoice};
+use crate::ui::ThemeChoice;
 
 use imp::{
-    raw_alerts, raw_hist_window, raw_lang_choice, raw_pinned, raw_skin_alpha, raw_skin_base,
-    raw_speed_unit, raw_status_items, raw_theme_choice,
+    raw_alerts, raw_hist_window, raw_lang_choice, raw_pinned, raw_skin_fields, raw_speed_unit,
+    raw_status_items, raw_theme_choice,
 };
 
-/// 底色（0xRRGGBB 打包整数）
+/// 底色（旧版单槽，0xRRGGBB 打包整数；保留读取兼容，并同步写入当前生效色）
 const KEY_SKIN_BASE: &str = "skinBase";
+/// 暗色组底色槽（0xRRGGBB 打包整数）
+const KEY_SKIN_BASE_DARK: &str = "skinBaseDark";
+/// 亮色组底色槽（0xRRGGBB 打包整数）
+const KEY_SKIN_BASE_LIGHT: &str = "skinBaseLight";
 /// 透明度（0.3..1.0）
 const KEY_SKIN_ALPHA: &str = "skinAlpha";
 /// 主题外观选择（0 跟随系统 / 1 亮色 / 2 暗色）
@@ -51,6 +55,51 @@ const KEY_ALERT_CPU_ENABLED: &str = "alertCpuEnabled";
 const KEY_ALERT_MEM_ENABLED: &str = "alertMemEnabled";
 /// 告警：磁盘开关
 const KEY_ALERT_DISK_ENABLED: &str = "alertDiskEnabled";
+
+/// 持久化层读出的底色原始字段（缺失为 None）
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct SkinRaw {
+    pub skin_base: Option<i64>,
+    pub skin_base_dark: Option<i64>,
+    pub skin_base_light: Option<i64>,
+    pub skin_alpha: Option<f64>,
+}
+
+/// 亮暗双槽底色设置：两个极性各自保存用户选过的底色（None = 使用该极性默认预设）
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct SkinPrefs {
+    pub dark_base: Option<[f32; 3]>,
+    pub light_base: Option<[f32; 3]>,
+    pub alpha: Option<f32>,
+}
+
+/// 底色亮度（Rec.709 加权）判极性：true = 亮色组
+fn base_is_light(base: &[f32; 3]) -> bool {
+    0.2126 * base[0] + 0.7152 * base[1] + 0.0722 * base[2] > 0.5
+}
+
+/// 原始字段 → 亮暗双槽设置：
+/// - 优先读双槽键 `skinBaseDark` / `skinBaseLight`
+/// - 旧版单槽 `skinBase` 按底色极性归入对应槽（只在该槽缺失时生效，不覆盖新键）
+fn skin_prefs_from_raw(raw: SkinRaw) -> SkinPrefs {
+    let mut dark = raw.skin_base_dark.map(unpack_base);
+    let mut light = raw.skin_base_light.map(unpack_base);
+    if let Some(legacy) = raw.skin_base {
+        let base = unpack_base(legacy);
+        if base_is_light(&base) {
+            if light.is_none() {
+                light = Some(base);
+            }
+        } else if dark.is_none() {
+            dark = Some(base);
+        }
+    }
+    SkinPrefs {
+        dark_base: dark,
+        light_base: light,
+        alpha: raw.skin_alpha.map(|a| (a as f32).clamp(0.3, 1.0)),
+    }
+}
 
 /// 持久化层读出的告警原始字段（缺失 / 解析失败为 None，由解析函数回退默认值）
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -99,10 +148,11 @@ fn alert_config_from_raw(raw: AlertRaw) -> AlertConfig {
 #[cfg(target_os = "macos")]
 mod imp {
     use super::{
-        AlertRaw, KEY_ALERTS, KEY_ALERT_COOLDOWN, KEY_ALERT_CPU_ENABLED, KEY_ALERT_CPU_PCT,
-        KEY_ALERT_CPU_SUSTAIN, KEY_ALERT_DISK_ENABLED, KEY_ALERT_DISK_FREE, KEY_ALERT_MEM_ENABLED,
-        KEY_ALERT_MEM_SUSTAIN, KEY_HIST_WINDOW, KEY_LANG_CHOICE, KEY_PINNED, KEY_SKIN_ALPHA,
-        KEY_SKIN_BASE, KEY_SPEED_UNIT, KEY_STATUS_ITEMS, KEY_THEME_CHOICE,
+        AlertRaw, SkinRaw, KEY_ALERTS, KEY_ALERT_COOLDOWN, KEY_ALERT_CPU_ENABLED,
+        KEY_ALERT_CPU_PCT, KEY_ALERT_CPU_SUSTAIN, KEY_ALERT_DISK_ENABLED, KEY_ALERT_DISK_FREE,
+        KEY_ALERT_MEM_ENABLED, KEY_ALERT_MEM_SUSTAIN, KEY_HIST_WINDOW, KEY_LANG_CHOICE, KEY_PINNED,
+        KEY_SKIN_ALPHA, KEY_SKIN_BASE, KEY_SKIN_BASE_DARK, KEY_SKIN_BASE_LIGHT, KEY_SPEED_UNIT,
+        KEY_STATUS_ITEMS, KEY_THEME_CHOICE,
     };
     use crate::alert::AlertConfig;
     use objc2_foundation::{NSString, NSUserDefaults};
@@ -133,12 +183,13 @@ mod imp {
         NSUserDefaults::standardUserDefaults().setDouble_forKey(v, &NSString::from_str(key));
     }
 
-    pub(super) fn raw_skin_base() -> Option<i64> {
-        has(KEY_SKIN_BASE).then(|| int(KEY_SKIN_BASE) as i64)
-    }
-
-    pub(super) fn raw_skin_alpha() -> Option<f64> {
-        has(KEY_SKIN_ALPHA).then(|| double(KEY_SKIN_ALPHA))
+    pub(super) fn raw_skin_fields() -> SkinRaw {
+        SkinRaw {
+            skin_base: has(KEY_SKIN_BASE).then(|| int(KEY_SKIN_BASE) as i64),
+            skin_base_dark: has(KEY_SKIN_BASE_DARK).then(|| int(KEY_SKIN_BASE_DARK) as i64),
+            skin_base_light: has(KEY_SKIN_BASE_LIGHT).then(|| int(KEY_SKIN_BASE_LIGHT) as i64),
+            skin_alpha: has(KEY_SKIN_ALPHA).then(|| double(KEY_SKIN_ALPHA)),
+        }
     }
 
     pub(super) fn raw_theme_choice() -> Option<i64> {
@@ -218,8 +269,18 @@ mod imp {
         }
     }
 
-    pub(super) fn save_skin(base: i64, alpha: f64) {
+    pub(super) fn save_skin_base(base: i64, light: bool) {
+        // 同步写旧单槽键（向下兼容旧版本）与当前极性槽
         set_int(KEY_SKIN_BASE, base as NSInteger);
+        let key = if light {
+            KEY_SKIN_BASE_LIGHT
+        } else {
+            KEY_SKIN_BASE_DARK
+        };
+        set_int(key, base as NSInteger);
+    }
+
+    pub(super) fn save_skin_alpha(alpha: f64) {
         set_double(KEY_SKIN_ALPHA, alpha);
     }
 
@@ -334,12 +395,15 @@ mod imp {
         write_map(&map);
     }
 
-    pub(super) fn raw_skin_base() -> Option<i64> {
-        get(super::KEY_SKIN_BASE).and_then(|v| v.parse().ok())
-    }
-
-    pub(super) fn raw_skin_alpha() -> Option<f64> {
-        get(super::KEY_SKIN_ALPHA).and_then(|v| v.parse().ok())
+    pub(super) fn raw_skin_fields() -> super::SkinRaw {
+        let map = read_map();
+        let i64_of = |k: &str| map.get(k).and_then(|v| v.parse::<i64>().ok());
+        super::SkinRaw {
+            skin_base: i64_of(super::KEY_SKIN_BASE),
+            skin_base_dark: i64_of(super::KEY_SKIN_BASE_DARK),
+            skin_base_light: i64_of(super::KEY_SKIN_BASE_LIGHT),
+            skin_alpha: map.get(super::KEY_SKIN_ALPHA).and_then(|v| v.parse().ok()),
+        }
     }
 
     pub(super) fn raw_theme_choice() -> Option<i64> {
@@ -428,10 +492,21 @@ mod imp {
         set(super::KEY_PINNED, list.to_string());
     }
 
-    pub(super) fn save_skin(base: i64, alpha: f64) {
-        // 单次读改写：底色与透明度一起落盘，只写一次文件
+    pub(super) fn save_skin_base(base: i64, light: bool) {
+        // 单次读改写：旧单槽键（向下兼容）+ 当前极性槽一起落盘
         let mut map = read_map();
         map.insert(super::KEY_SKIN_BASE.to_string(), base.to_string());
+        let key = if light {
+            super::KEY_SKIN_BASE_LIGHT
+        } else {
+            super::KEY_SKIN_BASE_DARK
+        };
+        map.insert(key.to_string(), base.to_string());
+        write_map(&map);
+    }
+
+    pub(super) fn save_skin_alpha(alpha: f64) {
+        let mut map = read_map();
         map.insert(super::KEY_SKIN_ALPHA.to_string(), format!("{alpha:.4}"));
         write_map(&map);
     }
@@ -456,11 +531,23 @@ pub enum StatusKind {
     Mem,
     Net,
     Disk,
+    /// 菜单栏 CPU 百分比文字
+    CpuText,
+    /// 菜单栏内存百分比文字
+    MemText,
 }
 
 impl StatusKind {
-    /// 设置页开关的展示顺序（也是菜单栏从左到右的绘制顺序）
-    pub const ALL: [StatusKind; 4] = [Self::Cpu, Self::Mem, Self::Net, Self::Disk];
+    /// 设置页开关的展示顺序（也是菜单栏从左到右的绘制顺序）：
+    /// 先图形项（趋势 / 内存条 / 网速 / 磁盘 IO），后文字项（CPU / 内存百分比）
+    pub const ALL: [StatusKind; 6] = [
+        Self::Cpu,
+        Self::Mem,
+        Self::Net,
+        Self::Disk,
+        Self::CpuText,
+        Self::MemText,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -468,6 +555,8 @@ impl StatusKind {
             Self::Mem => tr("内存条", "Memory bar"),
             Self::Net => tr("网速", "Network"),
             Self::Disk => tr("磁盘 IO", "Disk I/O"),
+            Self::CpuText => tr("CPU 百分比文字", "CPU percent text"),
+            Self::MemText => tr("内存百分比文字", "Memory percent text"),
         }
     }
 
@@ -481,8 +570,11 @@ impl StatusKind {
 pub struct StatusItems(u8);
 
 impl StatusItems {
-    /// 默认：CPU 趋势 + 内存条 + 网速（磁盘 IO 需要用户主动开启）
-    pub const DEFAULT: StatusItems = StatusItems(0b0111);
+    /// 默认：CPU 趋势 + 内存条 + 网速（磁盘 IO 与文字项需要用户主动开启）
+    pub const DEFAULT: StatusItems = StatusItems(0b000111);
+
+    /// 所有合法位的并集（读取持久化掩码时用于拒绝未知位，保持旧值兼容）
+    pub const VALID_MASK: u8 = 0b11_1111;
 
     pub fn has(self, kind: StatusKind) -> bool {
         self.0 & kind.bit() != 0
@@ -579,7 +671,7 @@ pub fn set_pinned(list: Vec<String>) {
 /// 启动装配：恢复显示项、告警开关与关注名单（历史窗口由 sampler 在其自身启动时读取）
 pub(crate) fn init_runtime() {
     if let Some(mask) = raw_status_items().and_then(|m| u8::try_from(m).ok()) {
-        if mask != 0 && mask < 0b1_0000 {
+        if mask != 0 && (mask & !StatusItems::VALID_MASK) == 0 {
             *STATUS_ITEMS.lock().unwrap() = StatusItems(mask);
         }
     }
@@ -614,12 +706,9 @@ pub(crate) fn save_hist_window(index: usize) {
     imp::save_hist_window(index as i64);
 }
 
-/// 启动时读回底色与透明度；键缺失时返回 None（保持内置默认）
-pub(crate) fn load_skin() -> Option<PanelSkin> {
-    Some(PanelSkin {
-        base: unpack_base(raw_skin_base()?),
-        alpha: (raw_skin_alpha()? as f32).clamp(0.3, 1.0),
-    })
+/// 启动时读回亮暗双槽底色与透明度；未设置 / 缺失项为 None（由 UI 用默认预设补齐）
+pub(crate) fn load_skin_prefs() -> SkinPrefs {
+    skin_prefs_from_raw(raw_skin_fields())
 }
 
 /// 启动时读回主题外观选择；键缺失或值非法返回 None
@@ -670,9 +759,14 @@ pub(crate) fn save_lang_choice(choice: LangChoice) {
     imp::save_lang_choice(index);
 }
 
-/// 保存底色与透明度（色块点击 / 滑条拖动时调用）
-pub(crate) fn save_skin(skin: PanelSkin) {
-    imp::save_skin(pack_base(skin.base), skin.alpha as f64);
+/// 保存底色到当前极性槽（色块点击时调用；不覆盖另一极性槽）
+pub(crate) fn save_skin_base(base: [f32; 3]) {
+    imp::save_skin_base(pack_base(base), base_is_light(&base));
+}
+
+/// 保存透明度（滑条拖动时调用；不改变任何底色槽）
+pub(crate) fn save_skin_alpha(alpha: f32) {
+    imp::save_skin_alpha(alpha.clamp(0.3, 1.0) as f64);
 }
 
 /// 保存主题外观选择（设置切换时调用）
@@ -785,5 +879,75 @@ alertCooldownSecs=-1\nalertCpuEnabled=0\n";
         }
         assert!(left.enabled().next().is_some());
         assert_eq!(StatusItems::DEFAULT.enabled().count(), 3);
+    }
+
+    #[test]
+    fn status_items_new_text_items_default_off_and_toggle() {
+        assert!(!StatusItems::DEFAULT.has(StatusKind::CpuText));
+        assert!(!StatusItems::DEFAULT.has(StatusKind::MemText));
+        let items = StatusItems::DEFAULT
+            .with(StatusKind::CpuText, true)
+            .and_then(|i| i.with(StatusKind::MemText, true))
+            .unwrap();
+        assert!(items.has(StatusKind::CpuText));
+        assert!(items.has(StatusKind::MemText));
+        assert_eq!(items.enabled().count(), 5);
+        // 合法位掩码覆盖全部显示项（新增项纳入持久化校验）
+        let all_bits = StatusKind::ALL.iter().fold(0u8, |m, k| m | k.bit());
+        assert_eq!(StatusItems::VALID_MASK, all_bits);
+        assert!(StatusKind::ALL.iter().all(|k| !k.label().is_empty()));
+    }
+
+    #[test]
+    fn skin_prefs_reads_two_slots_independently() {
+        let dark = pack_base([0.0, 0.0, 0.0]);
+        let light = pack_base([0.937, 0.941, 0.957]);
+        let p = skin_prefs_from_raw(SkinRaw {
+            skin_base: Some(dark),
+            skin_base_dark: Some(dark),
+            skin_base_light: Some(light),
+            skin_alpha: Some(0.5),
+        });
+        assert_eq!(p.dark_base, Some(unpack_base(dark)));
+        assert_eq!(p.light_base, Some(unpack_base(light)));
+        assert_eq!(p.alpha, Some(0.5));
+        assert_ne!(p.dark_base, p.light_base);
+        // 透明度越界夹紧，缺失时为 None
+        let clamped = skin_prefs_from_raw(SkinRaw {
+            skin_alpha: Some(5.0),
+            ..Default::default()
+        });
+        assert_eq!(clamped.alpha, Some(1.0));
+        assert!(clamped.dark_base.is_none() && clamped.light_base.is_none());
+    }
+
+    #[test]
+    fn skin_prefs_migrates_legacy_single_slot_by_polarity() {
+        let light = pack_base([0.937, 0.941, 0.957]);
+        let p = skin_prefs_from_raw(SkinRaw {
+            skin_base: Some(light),
+            ..Default::default()
+        });
+        assert!(base_is_light(
+            &p.light_base.expect("旧亮色底色应迁入亮色槽")
+        ));
+        assert!(p.dark_base.is_none());
+
+        let dark = pack_base([0.0, 0.0, 0.0]);
+        let p2 = skin_prefs_from_raw(SkinRaw {
+            skin_base: Some(light),
+            skin_base_dark: Some(dark),
+            ..Default::default()
+        });
+        assert_eq!(p2.dark_base, Some(unpack_base(dark)));
+        assert_eq!(p2.light_base, Some(unpack_base(light)));
+        // 新键优先于旧单槽同极性值
+        let dark2 = pack_base([0.102, 0.078, 0.063]);
+        let p3 = skin_prefs_from_raw(SkinRaw {
+            skin_base: Some(dark),
+            skin_base_dark: Some(dark2),
+            ..Default::default()
+        });
+        assert_eq!(p3.dark_base, Some(unpack_base(dark2)));
     }
 }

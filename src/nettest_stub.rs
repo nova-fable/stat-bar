@@ -492,8 +492,8 @@ fn curl_fail(code: Option<i32>, http: u16) -> Fail {
         Some(7) => Fail::Connect,
         Some(28) => Fail::Timeout,
         // TLS 各阶段错误（握手 / 证书 / 对端重置等）
-        Some(35) | Some(51) | Some(53) | Some(60) | Some(77) | Some(82) | Some(83)
-        | Some(90) | Some(91) => Fail::Tls,
+        Some(35) | Some(51) | Some(53) | Some(60) | Some(77) | Some(82) | Some(83) | Some(90)
+        | Some(91) => Fail::Tls,
         // 空响应 / 发送接收失败 / 传输中断——常见于连接被重置
         Some(52) | Some(55) | Some(56) | Some(18) | Some(23) => Fail::Reset,
         Some(c) => Fail::Other(c),

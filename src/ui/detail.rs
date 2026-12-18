@@ -2,8 +2,8 @@
 //! 内存压力 / 交换空间 / 磁盘卷容量，以及可排序搜索的进程明细。
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -11,7 +11,7 @@ use gpui_kit::component::progress::Progress;
 use gpui_kit::component::theme::Theme;
 use gpui_kit::component::{Disableable, Icon, Sizable};
 use gpui_kit::{
-    Context, Div, Hsla, IntoElement, ParentElement, SharedString, Styled, div, px, relative, rgb,
+    div, px, relative, rgb, Context, Div, Hsla, IntoElement, ParentElement, SharedString, Styled,
 };
 
 use super::procs::{self, ProcUi};
@@ -155,20 +155,22 @@ pub fn render(
                 )
                 // 网络详情头部右侧：测速入口（测速是 macOS 能力，其他平台由
                 // nettest::SUPPORTED 关闭，UI 层不写平台 cfg）
-                .children((resource == Resource::Network && nettest::SUPPORTED).then(|| {
-                    Button::new("speedtest-btn")
-                        .ghost()
-                        .compact()
-                        .icon(IconName::Gauge)
-                        .label(tr("测速", "Speed test"))
-                        .tooltip(tr("打开网络测速", "Open speed test"))
-                        .accessibility_label(tr("打开网络测速", "Open speed test"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.apply_view(View::SpeedTest);
-                            app::set_panel_frame(window, app::view_h(&View::SpeedTest));
-                            cx.notify();
-                        }))
-                })),
+                .children(
+                    (resource == Resource::Network && nettest::SUPPORTED).then(|| {
+                        Button::new("speedtest-btn")
+                            .ghost()
+                            .compact()
+                            .icon(IconName::Gauge)
+                            .label(tr("测速", "Speed test"))
+                            .tooltip(tr("打开网络测速", "Open speed test"))
+                            .accessibility_label(tr("打开网络测速", "Open speed test"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.apply_view(View::SpeedTest);
+                                app::set_panel_frame(window, app::view_h(&View::SpeedTest));
+                                cx.notify();
+                            }))
+                    }),
+                ),
         );
 
     match resource {
@@ -282,20 +284,18 @@ pub fn render(
                         .bg(rgb(m.color))
                 }));
             }
-            usage = usage
-                .child(seg_bar)
-                .children(mem_segs.iter().map(|m| {
-                    super::legend_row(
-                        theme,
-                        rgb(m.color).into(),
-                        m.label,
-                        if sampled {
-                            format!("{:.2} GB", m.gb)
-                        } else {
-                            "—".into()
-                        },
-                    )
-                }));
+            usage = usage.child(seg_bar).children(mem_segs.iter().map(|m| {
+                super::legend_row(
+                    theme,
+                    rgb(m.color).into(),
+                    m.label,
+                    if sampled {
+                        format!("{:.2} GB", m.gb)
+                    } else {
+                        "—".into()
+                    },
+                )
+            }));
             // 交换空间：读不到不显示；总量为 0 表示未启用
             if let Some(total) = s.swap_total_gb {
                 let value = match s.swap_used_gb {
@@ -590,11 +590,17 @@ fn cores_card(theme: &Theme, cores: &[f32]) -> Div {
                 })),
         )
     } else {
-        card.child(div().flex().flex_wrap().gap_1().children(cores.iter().map(|v| {
-            let mut c = blue;
-            c.a = 0.12 + 0.88 * frac(*v);
-            div().size(px(14.)).rounded(px(3.)).bg(c)
-        })))
+        card.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .children(cores.iter().map(|v| {
+                    let mut c = blue;
+                    c.a = 0.12 + 0.88 * frac(*v);
+                    div().size(px(14.)).rounded(px(3.)).bg(c)
+                })),
+        )
     }
 }
 
@@ -670,14 +676,11 @@ fn volumes_card(cx: &mut Context<PanelView>, theme: &Theme, vols: &[sampler::Vol
 
         // 当前卷对应的扫描状态（全局单任务，按路径与卷行匹配）
         let running_here = matches!(scan_state, ScanState::Running)
-            && target
-                .as_deref()
-                .is_some_and(|p| same_mount(p, &v.mount));
-        let ready_here = matches!(&scan_state, ScanState::Ready { path, .. } if same_mount(path, &v.mount));
+            && target.as_deref().is_some_and(|p| same_mount(p, &v.mount));
+        let ready_here =
+            matches!(&scan_state, ScanState::Ready { path, .. } if same_mount(path, &v.mount));
         let failed_here = matches!(scan_state, ScanState::Failed(_))
-            && target
-                .as_deref()
-                .is_some_and(|p| same_mount(p, &v.mount));
+            && target.as_deref().is_some_and(|p| same_mount(p, &v.mount));
 
         if running_here {
             let path = target.as_deref().unwrap_or(&v.mount);
@@ -884,10 +887,7 @@ fn scan_result_block(
                         .value(share)
                         // 品牌数据色：磁盘紫
                         .color(rgb(0xbf5af2))
-                        .accessibility_label(SharedString::from(format!(
-                            "{} {share:.0}%",
-                            e.name
-                        ))),
+                        .accessibility_label(SharedString::from(format!("{} {share:.0}%", e.name))),
                 ),
         );
     }
@@ -909,8 +909,7 @@ fn scan_result_block(
 fn adapters_card(theme: &Theme) -> Div {
     let adapters = sampler::net_adapters();
     let loaded = sampler::detail_loaded(Resource::Network.kind());
-    let mut card =
-        card_shell(theme).child(caption(theme, tr("每网卡速率", "Per-adapter rates")));
+    let mut card = card_shell(theme).child(caption(theme, tr("每网卡速率", "Per-adapter rates")));
     if adapters.is_empty() {
         if loaded {
             return card.child(
@@ -1065,10 +1064,7 @@ fn ports_card(cx: &mut Context<PanelView>, theme: &Theme) -> Div {
     if cfg!(target_os = "macos") {
         card = card.child(caption(
             theme,
-            tr(
-                "仅显示当前用户可见端口",
-                "Current user's ports only",
-            ),
+            tr("仅显示当前用户可见端口", "Current user's ports only"),
         ));
     }
     match state {
@@ -1096,8 +1092,7 @@ fn ports_card(cx: &mut Context<PanelView>, theme: &Theme) -> Div {
             }
             if total > PORTS_SHOW_MAX {
                 let more = total - PORTS_SHOW_MAX;
-                let text =
-                    tr("还有 {n} 条", "{n} more").replace("{n}", &more.to_string());
+                let text = tr("还有 {n} 条", "{n} more").replace("{n}", &more.to_string());
                 card = card.child(
                     div()
                         .text_size(px(11.))
