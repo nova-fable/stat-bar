@@ -5,7 +5,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::theme::Theme;
 use gpui_kit::component::Icon;
 use gpui_kit::{
-    Context, Div, InteractiveElement, ParentElement, Role, SharedString, Stateful,
+    Context, Div, InteractiveElement, IntoElement, ParentElement, Role, SharedString, Stateful,
     StatefulInteractiveElement, Styled, div, px, relative, rgb,
 };
 
@@ -13,7 +13,7 @@ use super::{PanelView, Resource, View};
 use crate::app;
 use crate::fmt::fmt_speed;
 use crate::i18n::tr;
-use crate::sampler::{self, Snapshot};
+use crate::sampler::{self, PowerStatus, Snapshot};
 
 pub fn render(cx: &mut Context<PanelView>, theme: &Theme, s: &Snapshot) -> Div {
     // 只构造主视图实际用到的曲线序列（CPU 用户/系统 + 内存）；磁盘与网络卡没有趋势图
@@ -56,11 +56,13 @@ pub fn render(cx: &mut Context<PanelView>, theme: &Theme, s: &Snapshot) -> Div {
         .flex()
         .flex_col()
         .gap_3()
-        // 头部：应用名
+        // 头部：应用名 + 电池 / 电源紧凑状态（无电池设备不显示任何电池元素）
         .child(
             div()
                 .flex()
                 .justify_between()
+                .items_center()
+                .gap_2()
                 .mb_2()
                 .child(
                     div()
@@ -77,7 +79,8 @@ pub fn render(cx: &mut Context<PanelView>, theme: &Theme, s: &Snapshot) -> Div {
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .child("StatBar"),
                         ),
-                ),
+                )
+                .children(s.power.map(|p| battery_badge(theme, p))),
         )
         // CPU 卡 → CPU 详情
         .child(
@@ -162,7 +165,37 @@ pub fn render(cx: &mut Context<PanelView>, theme: &Theme, s: &Snapshot) -> Div {
                                     } else {
                                         "—".into()
                                     },
-                                )),
+                                ))
+                                // 本次运行累计收发（上行 tx 在前、下行 rx 在后）
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .min_w_0()
+                                        .pt_1()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(theme.muted_foreground)
+                                                .truncate()
+                                                .child(tr("本次运行累计", "Since launch")),
+                                        )
+                                        .child(cumulative_row(
+                                            theme,
+                                            IconName::ArrowUp,
+                                            rgb(0xff9f0a).into(),
+                                            s.tx_total,
+                                            sampled,
+                                        ))
+                                        .child(cumulative_row(
+                                            theme,
+                                            IconName::ArrowDown,
+                                            rgb(0x64d2ff).into(),
+                                            s.rx_total,
+                                            sampled,
+                                        )),
+                                ),
                         ),
                 )
                 .child(
@@ -228,6 +261,86 @@ pub fn render(cx: &mut Context<PanelView>, theme: &Theme, s: &Snapshot) -> Div {
                         cx.quit();
                     },
                 )),
+        )
+}
+
+/// 电池 / 电源紧凑徽章：电量百分比（读不到显示 —）+ 充电 / 交流电 / 电池状态。
+/// 仅在 `Snapshot.power` 为 Some 时由调用方渲染（无电池设备不显示，绝不显示 0%）
+fn battery_badge(theme: &Theme, p: PowerStatus) -> Div {
+    let percent_text = p
+        .percent
+        .map(|v| format!("{:.0}%", v.clamp(0.0, 100.0)))
+        .unwrap_or_else(|| "—".to_string());
+    let low = !p.on_ac && p.percent.is_some_and(|v| v <= 20.0);
+    let (icon, icon_color, status) = if p.charging {
+        (
+            IconName::BatteryCharging,
+            theme.success,
+            tr("充电中", "Charging"),
+        )
+    } else if p.on_ac {
+        (IconName::Plug, theme.info, tr("已接电源", "Plugged in"))
+    } else if low {
+        (IconName::BatteryLow, theme.danger, tr("电量偏低", "Low battery"))
+    } else {
+        (
+            IconName::Battery,
+            theme.muted_foreground,
+            tr("使用电池", "On battery"),
+        )
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .flex_shrink_0()
+        .child(Icon::new(icon).size(px(13.)).text_color(icon_color))
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(theme.foreground)
+                .child(SharedString::from(percent_text)),
+        )
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(theme.muted_foreground)
+                .child(status),
+        )
+}
+
+/// 累计流量单行：方向图标（颜色与实时速率一致）+ 字节量（未采样时显示 —）
+fn cumulative_row(
+    theme: &Theme,
+    icon: IconName,
+    color: gpui_kit::Hsla,
+    bytes: u64,
+    sampled: bool,
+) -> impl IntoElement {
+    let value = if sampled {
+        super::fmt_bytes(bytes)
+    } else {
+        "—".to_string()
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .w_full()
+        .min_w_0()
+        .child(
+            Icon::new(icon)
+                .size(px(11.))
+                .flex_shrink_0()
+                .text_color(color),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(12.))
+                .text_color(theme.foreground)
+                .child(SharedString::from(value)),
         )
 }
 

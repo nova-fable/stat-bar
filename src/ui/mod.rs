@@ -245,10 +245,17 @@ fn bind_view_resources(view: View) {
 }
 
 /// 面板收起 / 关闭：释放只在视图可见时才需要的后台资源
-/// （明细枚举与温度采样线程），守住常驻应用的占用约束
+/// （明细枚举与温度采样线程），以及按需查询的端口 / 目录扫描状态，
+/// 守住常驻应用的占用约束
 pub(crate) fn release_view_resources() {
     crate::sampler::set_active(None);
     crate::thermal::set_enabled(false);
+    // 丢弃挂起的监听端口查询结果（代数号失效）与已展示结果
+    detail::clear_ports();
+    // 取消并清空目录占用扫描（避免面板收起后后台线程 / 结果残留）
+    crate::disk_scan::cancel();
+    crate::disk_scan::clear();
+    detail::clear_scan_target();
 }
 
 pub struct PanelView {
@@ -352,9 +359,20 @@ impl PanelView {
     /// 切换视图：同步采样的明细资源与窗口高度。
     /// 测速不随视图切换中止——后台跑完即可，只有界面上的「停止」才中止（见 `nettest`）。
     pub(crate) fn apply_view(&mut self, view: View) {
-        if self.view != view {
+        let prev = self.view;
+        if prev != view {
             // 切换视图 / 资源：清空选中与结束流程（搜索文本与排序偏好保留）
             self.procs.reset_interaction();
+            // 离开网络详情 / 切到其它视图：清空监听端口结果并让挂起查询失效
+            if view != View::Detail(Resource::Network) {
+                detail::clear_ports();
+            }
+            // 离开磁盘详情：取消并清空目录占用扫描，避免后台线程 / 结果残留
+            if prev == View::Detail(Resource::Disk) && view != View::Detail(Resource::Disk) {
+                crate::disk_scan::cancel();
+                crate::disk_scan::clear();
+                detail::clear_scan_target();
+            }
         }
         self.view = view;
         bind_view_resources(view);
@@ -577,6 +595,66 @@ pub(crate) fn ago_secs_text(secs: u64) -> String {
     } else {
         format!("{} {}", secs / 60, tr("分钟前", "min ago"))
     }
+}
+
+/// 字节量格式化（累计流量 / 目录占用）：按 1024 进制自适应 B / KB / MB / GB / TB，
+/// 数值沿用统一缩写规则（≥100 取整、否则一位小数）
+pub(crate) fn fmt_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
+    let b = bytes as f64;
+    let (value, symbol) = if b >= TB {
+        (b / TB, "TB")
+    } else if b >= GB {
+        (b / GB, "GB")
+    } else if b >= MB {
+        (b / MB, "MB")
+    } else if b >= KB {
+        (b / KB, "KB")
+    } else {
+        (b, "B")
+    };
+    format!("{} {symbol}", crate::fmt::fmt_quantity(value))
+}
+
+/// 温度历史采样间隔（秒）：与 thermal 后台采样节拍一致
+const TEMP_STEP_SECS: f64 = 3.0;
+
+/// 温度历史 → 趋势图数据点（x = 几秒前，按 3 秒一点倒推）
+pub(crate) fn temp_points(history: &[f32]) -> Vec<(usize, f32)> {
+    let len = history.len();
+    history
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (((len - 1 - i) as f64 * TEMP_STEP_SECS) as usize, *v))
+        .collect()
+}
+
+/// 温度趋势图：浅色填充 + 橙色描边，量程由调用方按窗口内温度自适应（单位 °C）
+pub(crate) fn temp_chart(
+    points: Vec<(usize, f32)>,
+    lo: f32,
+    hi: f32,
+    height: f32,
+) -> impl IntoElement {
+    // 品牌数据色：温度橙（与收发速率的橙色同族）
+    let color: Hsla = rgb(0xff9f0a).into();
+    div().h(px(height)).child(
+        AreaChart::<(usize, f32), String, f32>::new(points)
+            .x(|p| p.0.to_string())
+            .y(|p| p.1)
+            .fill(lighten(color, 0.6))
+            .stroke(color)
+            .name(tr("温度", "Temperature"))
+            .tooltip_title(|p| SharedString::from(ago_secs_text(p.0 as u64)))
+            .tooltip_value(|_, _, v| SharedString::from(format!("{v:.1}°C")))
+            .y_domain(lo, hi)
+            .x_axis(false)
+            .grid(false)
+            .linear(),
+    )
 }
 
 /// 趋势图：浅色填充 + 原色描边（与 CPU 堆叠色带同风格），统一悬停格式（几秒前 / 一位小数）

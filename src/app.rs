@@ -55,16 +55,18 @@ fn clamp_panel_height(target_h: f32, visible_h: f32) -> f32 {
 }
 
 /// 各视图高度（切换视图时联动窗口高度）
-pub const VIEW_HOME_H: f32 = 686.0;
-pub const VIEW_SETTINGS_H: f32 = 986.0;
+/// Home：三张资源卡 + 网络卡累计流量行 + 顶部电池徽章行（无电池时自然留白）
+pub const VIEW_HOME_H: f32 = 744.0;
+/// Settings：包含后续新增项的滚动内容区，适当上调高度并保留滚动访问
+pub const VIEW_SETTINGS_H: f32 = 1380.0;
 /// 内存详情：压力 / swap / 进程明细（实测内容高度，含操作条槽位）
 pub const VIEW_MEM_DETAIL_H: f32 = 910.0;
-/// 网络详情：实时速率 + 进程明细（含操作条槽位）
-pub const VIEW_NET_DETAIL_H: f32 = 683.0;
-/// CPU 详情：比其他详情多两行用户态/系统态图例，趋势图也更高
-pub const VIEW_CPU_DETAIL_H: f32 = 973.0;
-/// 磁盘详情：蝶形 IO 曲线 + 读/写图例 + 温度徽标 + 进程列表
-pub const VIEW_DISK_DETAIL_H: f32 = 885.0;
+/// 网络详情：实时速率 + 累计流量 + 每网卡速率 + 监听端口卡 + 进程明细
+pub const VIEW_NET_DETAIL_H: f32 = 1000.0;
+/// CPU 详情：用户态/系统态图例 + 趋势图 + 温度趋势图（有传感器时）+ 每核 + 进程明细
+pub const VIEW_CPU_DETAIL_H: f32 = 1100.0;
+/// 磁盘详情：蝶形 IO 曲线 + 读/写图例 + 卷容量（含目录占用分析入口）+ 进程列表
+pub const VIEW_DISK_DETAIL_H: f32 = 1100.0;
 /// 测速视图：总网速卡（半圆仪表盘 + 上行条 + 2 行 + 按钮 + 状态行）
 /// + 站点测速卡（5 行 + 按钮 + 状态行）；高度为实测内容高度
 pub const VIEW_SPEEDTEST_H: f32 = 713.0;
