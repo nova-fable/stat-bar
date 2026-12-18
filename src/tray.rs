@@ -243,7 +243,8 @@ pub fn notify(title: &str, body: &str) {
 
 /// 按定长 UTF-16 缓冲写入字符串：超长截断，末尾保留 NUL（缓冲初始即全零）
 fn copy_utf16(dst: &mut [u16], s: &str) {
-    for (d, u) in dst.iter_mut().zip(s.encode_utf16().take(dst.len() - 1)) {
+    let max_len = dst.len().saturating_sub(1);
+    for (d, u) in dst.iter_mut().zip(s.encode_utf16().take(max_len)) {
         *d = u;
     }
 }
