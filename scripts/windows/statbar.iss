@@ -1,13 +1,13 @@
 ; StatBar Windows 安装器（Inno Setup 6）。未签名、未公证。
 ; 构建（Windows 上）：
 ;   cargo build --release --locked
-;   ISCC.exe /DMyAppVersion=0.2.0 scripts\windows\statbar.iss
+;   ISCC.exe /DMyAppVersion=0.6.0 scripts\windows\statbar.iss
 ; 产物：target\installer\StatBar-<版本>-setup.exe
 ; 说明：目标 Windows 10 1809+ x64；按用户安装（不需要管理员），卸载时清理开机自启项。
 
 #define MyAppName "StatBar"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.0"
+  #define MyAppVersion "0.6.0"
 #endif
 #define MyAppExe "statbar.exe"
 
