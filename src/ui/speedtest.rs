@@ -6,13 +6,16 @@
 //! 状态由后台线程发布，本视图每次渲染克隆读取；测速进行中面板以更细粒度重绘。
 
 use gpui_kit::{
-    Context, Div, Hsla, InteractiveElement, ParentElement, PathBuilder, Point, SharedString,
-    StatefulInteractiveElement, Styled, canvas, div, point, px, rgb,
+    Context, Div, Hsla, ParentElement, PathBuilder, Point, SharedString, Styled, canvas, div, point,
+    px, rgb,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::empty::{
+    Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
+};
 use gpui_kit::component::progress::Progress;
-use gpui_kit::component::tab::TabBar;
+use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::theme::Theme;
 use gpui_kit::component::{Disableable, Icon, Sizable};
 
@@ -27,11 +30,22 @@ use crate::nettest::{self, Fail, Kind, RowState, TARGETS};
 const GAUGE_H: f32 = 118.0;
 /// 仪表盘主刻度数量（含两端，0..=MAX 均分）
 const GAUGE_TICKS: usize = 9;
-/// 空状态下的量程默认值（按单位族给一个常见上限，避免刻度显示 0..1）
-const IDLE_MAX_MBS: f64 = 100.0; // 100 MB/s
-const IDLE_MAX_MBPS: f64 = 1000.0; // 1000 Mbps
+/// 空状态量程（字节族）：常见 100 MB/s 上限，避免刻度显示 0..1
+const IDLE_MAX_BYTES: f64 = 100.0 * 1024.0 * 1024.0;
+/// 空状态量程（比特族）：常见 100 Mbps 上限（与字节族同为干净的三位数刻度）
+const IDLE_MAX_BPS: f64 = 100.0 * 1e6 / 8.0;
 
 pub fn render(cx: &mut Context<PanelView>, theme: &Theme) -> Div {
+    // 非 macOS 平台 nettest 是空实现（SUPPORTED == false）：
+    // 不显示可点击的测速按钮（点了也不会发生任何事），改为空状态说明
+    if !nettest::SUPPORTED {
+        return div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(header(cx, theme))
+            .child(unsupported_state(theme));
+    }
     let st = nettest::state();
     let bw_running = st.running == Some(Kind::Bandwidth);
     let tg_running = st.running == Some(Kind::Targets);
@@ -45,9 +59,37 @@ pub fn render(cx: &mut Context<PanelView>, theme: &Theme) -> Div {
         .child(targets_card(cx, theme, &st, tg_running, bw_running))
 }
 
+/// 平台不支持测速时的空状态（gpui-kit `Empty`）
+fn unsupported_state(theme: &Theme) -> Div {
+    div().flex().flex_col().child(
+        Empty::new().header(
+            EmptyHeader::new()
+                .media(
+                    EmptyMedia::new()
+                        .with_variant(EmptyMediaVariant::Icon)
+                        .child(
+                            Icon::new(IconName::Gauge)
+                                .size(px(18.))
+                                .text_color(theme.muted_foreground),
+                        ),
+                )
+                .title(EmptyTitle::new().child(tr(
+                    "当前平台暂不支持测速",
+                    "Speed test is unavailable on this platform",
+                )))
+                .description(EmptyDescription::new().child(tr(
+                    "测速依赖系统自带的网络质量工具与实时网卡计数，仅在 macOS 可用。",
+                    "Speed test relies on the system network-quality tool and live interface counters, so it is only available on macOS.",
+                ))),
+        ),
+    )
+}
+
 /// 头部：返回（回网络详情）+ 标题；右侧为速率单位切换（测速前后随时可切）
 fn header(cx: &mut Context<PanelView>, theme: &Theme) -> Div {
-    let hover_bg = theme.muted;
+    let unit_tabs = SpeedUnit::ALL.into_iter().map(|u| {
+        Tab::new().label(u.label()).aria_label(u.option_label())
+    });
     div()
         .flex()
         .justify_between()
@@ -59,15 +101,12 @@ fn header(cx: &mut Context<PanelView>, theme: &Theme) -> Div {
                 .gap_1()
                 .items_center()
                 .child(
-                    div()
-                        .id("back-btn")
-                        .flex()
-                        .items_center()
-                        .p_1()
-                        .rounded(px(6.))
-                        .text_color(theme.muted_foreground)
-                        .hover(move |s| s.bg(hover_bg))
-                        .child(Icon::new(IconName::ChevronLeft).size(px(13.)))
+                    Button::new("back-btn")
+                        .ghost()
+                        .compact()
+                        .icon(IconName::ChevronLeft)
+                        .tooltip(tr("返回", "Back"))
+                        .accessibility_label(tr("返回网络详情", "Back to network details"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.apply_view(View::Detail(Resource::Network));
                             app::set_panel_frame(
@@ -90,11 +129,11 @@ fn header(cx: &mut Context<PanelView>, theme: &Theme) -> Div {
                         ),
                 ),
         )
-        // 速率单位：字节每秒 / 比特每秒（切换后所有速率即时换算并持久化）
+        // 速率单位：字节每秒 / 比特每秒（与设置页共用同一持久化状态，切换后即时换算）
         .child(
             TabBar::new("speed-unit")
                 .segmented()
-                .children(SpeedUnit::ALL.iter().map(|u| u.label()))
+                .children(unit_tabs)
                 .selected_index(fmt::speed_unit().index())
                 .on_click(cx.listener(|_, ix, _, cx| {
                     fmt::set_speed_unit(SpeedUnit::from_index(*ix));
@@ -166,6 +205,7 @@ fn band_card(
                 .child(super::net_row(
                     theme,
                     IconName::ArrowUp,
+                    // 收发色属品牌数据色，按 AGENTS 例外保留固定色
                     rgb(0xff9f0a).into(),
                     tr("上传", "Upload"),
                     if has_data {
@@ -181,10 +221,11 @@ fn band_card(
                         .color(<Hsla as From<gpui_kit::Rgba>>::from(rgb(0xff9f0a))),
                 ),
         )
+        // 延迟 / 响应性图标用主题令牌（warning / info），不手写近似色
         .child(super::net_row(
             theme,
             IconName::Timer,
-            rgb(0xffd60a).into(),
+            theme.warning,
             tr("延迟", "Latency"),
             match st.band {
                 Some(b) if b.rtt_ms > 0.0 => fmt::fmt_delay(b.rtt_ms),
@@ -194,7 +235,7 @@ fn band_card(
         .child(super::net_row(
             theme,
             IconName::Activity,
-            rgb(0xbf5af2).into(),
+            theme.info,
             tr("响应性", "Responsiveness"),
             match st.band {
                 Some(b) if b.rpm > 0.0 => format!("{:.0} rpm", b.rpm),
@@ -225,7 +266,8 @@ fn gauge(
     peak_disp: f64,
 ) -> Div {
     let track = theme.muted;
-    let value_color: Hsla = rgb(0x64d2ff).into();
+    // 当前值弧用网络品牌色（与主页 / 详情页网络卡一致）
+    let value_color: Hsla = Resource::Network.color();
     let needle_color = theme.foreground;
     let peak_color = theme.muted_foreground;
     let frac = if scale > 0.0 {
@@ -369,7 +411,7 @@ fn gauge(
                         )
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(px(11.))
                                 .text_color(theme.muted_foreground)
                                 .child(symbol),
                         ),
@@ -380,7 +422,7 @@ fn gauge(
             div()
                 .flex()
                 .justify_between()
-                .text_size(px(10.))
+                .text_size(px(11.))
                 .text_color(theme.muted_foreground)
                 .child("0")
                 .child(SharedString::from(max_label)),
@@ -388,10 +430,11 @@ fn gauge(
 }
 
 /// 空状态量程（字节/秒）：按单位族给一个常见上限
+/// （字节族 100 MB/s · 比特族 100 Mbps，换算后量程显示始终是干净的三位数）
 fn idle_scale_bytes(unit: SpeedUnit) -> f64 {
     match unit {
-        SpeedUnit::Bytes => IDLE_MAX_MBS * 1024.0 * 1024.0,
-        SpeedUnit::Bits => IDLE_MAX_MBPS * 1e6 / 8.0,
+        SpeedUnit::Bytes => IDLE_MAX_BYTES,
+        SpeedUnit::Bits => IDLE_MAX_BPS,
     }
 }
 
@@ -458,20 +501,35 @@ fn action_button(
     running: bool,
     other_running: bool,
 ) -> Div {
+    let (label, tip) = if running {
+        (
+            tr("停止", "Stop"),
+            tr("停止当前测速", "Stop the running test"),
+        )
+    } else {
+        (
+            tr("开始测速", "Start test"),
+            tr("开始测速（关掉面板仍在后台进行）", "Start the test (keeps running if the panel closes)"),
+        )
+    };
     let button = if running {
         Button::new(id)
-            .label(tr("停止", "Stop"))
+            .label(label)
             .danger()
             .w_full()
+            .tooltip(tip)
+            .accessibility_label(tip)
             .on_click(cx.listener(|_, _, _, cx| {
                 nettest::abort();
                 cx.notify();
             }))
     } else {
         Button::new(id)
-            .label(tr("开始测速", "Start test"))
+            .label(label)
             .primary()
             .w_full()
+            .tooltip(tip)
+            .accessibility_label(tip)
             .disabled(other_running)
             .on_click(cx.listener(move |_, _, _, cx| {
                 nettest::start(kind);
@@ -500,7 +558,7 @@ fn status_line(theme: &Theme, id: &'static str, status: Status) -> Div {
         }))
         .child(
             div()
-                .text_size(px(11.))
+                .text_size(px(12.))
                 .text_color(if danger {
                     theme.danger
                 } else {
@@ -559,8 +617,11 @@ fn targets_status(st: &nettest::State, running: bool) -> Status {
             progress: true,
         }
     } else {
+        // 站点数量跟随目标表动态生成，避免写死数字与 TARGETS 脱节
+        let text = tr("依次测试 {n} 个站点", "Tests {n} sites sequentially")
+            .replace("{n}", &TARGETS.len().to_string());
         Status {
-            text: tr("依次测试 5 个站点", "Tests 5 sites sequentially").to_string(),
+            text,
             danger: false,
             progress: false,
         }
@@ -579,5 +640,43 @@ fn fail_text(f: Fail) -> String {
         Fail::Parse => tr("输出解析失败", "Bad output").to_string(),
         Fail::Tool => tr("无法启动测速工具", "Cannot start tool").to_string(),
         Fail::Other(c) => format!("{} ({})", tr("错误", "Error"), c),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 空状态量程必须与单位族一致且刻度干净（字节族 100 MB/s · 比特族 100 Mbps），
+    /// 不能因为进制/量级换算出现 1.0 Gbps 之类与常量意图不符的刻度
+    #[test]
+    fn idle_gauge_scale_is_readable() {
+        for unit in SpeedUnit::ALL {
+            let (base, symbol, _) = fmt::rate_parts(idle_scale_bytes(unit), unit);
+            let scale = fmt::nice_max(base);
+            match unit {
+                SpeedUnit::Bytes => {
+                    assert_eq!(symbol, "MB/s");
+                    assert_eq!(scale, 100.0);
+                    assert_eq!(fmt::fmt_quantity(scale), "100");
+                }
+                SpeedUnit::Bits => {
+                    assert_eq!(symbol, "Mbps");
+                    assert_eq!(scale, 100.0);
+                    assert_eq!(fmt::fmt_quantity(scale), "100");
+                }
+            }
+        }
+    }
+
+    /// 站点数量文案跟随 TARGETS 长度，不写死数字
+    #[test]
+    fn idle_targets_text_uses_target_count() {
+        let st = nettest::state();
+        let text = targets_status(&st, false).text;
+        assert!(
+            text.contains(&TARGETS.len().to_string()),
+            "expected count in {text}"
+        );
     }
 }
