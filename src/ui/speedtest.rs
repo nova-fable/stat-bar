@@ -49,14 +49,41 @@ pub fn render(cx: &mut Context<PanelView>, theme: &Theme) -> Div {
     let st = nettest::state();
     let bw_running = st.running == Some(Kind::Bandwidth);
     let tg_running = st.running == Some(Kind::Targets);
+    // Windows 等平台只支持站点测速（BANDWIDTH_SUPPORTED == false）：
+    // 隐藏总带宽仪表盘卡（不显示不可用的空仪表盘），只保留站点测速流程
+    let band_supported = nettest::BANDWIDTH_SUPPORTED;
 
     div()
         .flex()
         .flex_col()
         .gap_3()
         .child(header(cx, theme))
-        .child(band_card(cx, theme, &st, bw_running, tg_running))
+        .children(show_band_card(band_supported).then(|| {
+            band_card(cx, theme, &st, bw_running, tg_running)
+        }))
         .child(targets_card(cx, theme, &st, tg_running, bw_running))
+}
+
+/// 总带宽卡是否显示（纯函数便于单测）：仅平台支持整机总带宽测试时显示
+fn show_band_card(bandwidth_supported: bool) -> bool {
+    bandwidth_supported
+}
+
+/// 页面标题：仅站点测速平台用「站点测速」，支持总带宽的平台用「测速」
+fn page_title(bandwidth_supported: bool) -> &'static str {
+    if bandwidth_supported {
+        tr("测速", "Speed test")
+    } else {
+        tr("站点测速", "Site speed test")
+    }
+}
+
+/// 该类型测速在当前能力下是否可用（仅站点测速平台不启动总带宽测试）
+fn kind_supported(kind: Kind, bandwidth_supported: bool) -> bool {
+    match kind {
+        Kind::Bandwidth => bandwidth_supported,
+        Kind::Targets => true,
+    }
 }
 
 /// 平台不支持测速时的空状态（gpui-kit `Empty`）
@@ -125,7 +152,7 @@ fn header(cx: &mut Context<PanelView>, theme: &Theme) -> Div {
                         .child(
                             div()
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .child(tr("测速", "Speed test")),
+                                .child(page_title(nettest::BANDWIDTH_SUPPORTED)),
                         ),
                 ),
         )
@@ -532,7 +559,10 @@ fn action_button(
             .accessibility_label(tip)
             .disabled(other_running)
             .on_click(cx.listener(move |_, _, _, cx| {
-                nettest::start(kind);
+                // 能力守卫：不支持总带宽的平台不发起 Kind::Bandwidth（避免无意义失败）
+                if kind_supported(kind, nettest::BANDWIDTH_SUPPORTED) {
+                    nettest::start(kind);
+                }
                 cx.notify();
             }))
     };
@@ -678,5 +708,31 @@ mod tests {
             text.contains(&TARGETS.len().to_string()),
             "expected count in {text}"
         );
+    }
+
+    /// 总带宽卡只在平台支持总带宽测试时显示（Windows 隐藏，不显示空仪表盘）
+    #[test]
+    fn band_card_only_when_bandwidth_supported() {
+        assert!(!show_band_card(false));
+        assert!(show_band_card(true));
+        // 当前平台能力与 cfg 一致：macOS 支持总带宽，其他平台（Windows 桩）只支持站点测速
+        assert_eq!(
+            show_band_card(nettest::BANDWIDTH_SUPPORTED),
+            cfg!(target_os = "macos")
+        );
+    }
+
+    /// 仅站点测速平台：标题使用站点测速，且不允许启动总带宽测试
+    #[test]
+    fn site_only_platform_title_and_start_guard() {
+        assert_eq!(
+            page_title(false),
+            tr("站点测速", "Site speed test")
+        );
+        assert_eq!(page_title(true), tr("测速", "Speed test"));
+        assert!(!kind_supported(Kind::Bandwidth, false));
+        assert!(kind_supported(Kind::Targets, false));
+        assert!(kind_supported(Kind::Bandwidth, true));
+        assert!(kind_supported(Kind::Targets, true));
     }
 }
