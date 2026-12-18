@@ -1,6 +1,6 @@
 //! 进程应用图标提取：macOS 经 NSWorkspace（.app 包图标），Windows 经
 //! SHGetFileInfo（exe 关联图标 → HICON → GetDIBits 解出 RGBA）。
-//! 按 pid 缓存，仅在主线程调用。
+//! 按可执行文件路径缓存，仅在主线程调用。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -11,9 +11,13 @@ use gpui_kit::RenderImage;
 #[cfg(target_os = "macos")]
 use std::ffi::c_void;
 #[cfg(target_os = "macos")]
+use std::ptr::NonNull;
+#[cfg(target_os = "macos")]
 use objc2::rc::Retained;
 #[cfg(target_os = "macos")]
 use objc2_app_kit::{NSImage, NSWorkspace};
+#[cfg(target_os = "macos")]
+use objc2_core_foundation::CFRetained;
 #[cfg(target_os = "macos")]
 use objc2_core_graphics::{CGColorSpace, CGLineCap, CGContext};
 #[cfg(target_os = "macos")]
@@ -25,25 +29,73 @@ use crate::status_item::cg_shim;
 use image::{Frame as ImageFrame, RgbaImage};
 use smallvec::smallvec;
 
-/// 图标缓存：pid → 图标（None 表示提取失败，避免反复尝试）
-static ICON_CACHE: std::sync::LazyLock<Mutex<HashMap<u32, Option<Arc<RenderImage>>>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+/// 图标缓存上限：进程列表滚动时按 LRU 淘汰最久未用项，避免无限增长
+const ICON_CACHE_MAX: usize = 256;
+
+#[derive(Clone)]
+struct CacheEntry {
+    icon: Option<Arc<RenderImage>>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct IconCache {
+    entries: HashMap<String, CacheEntry>,
+    tick: u64,
+}
+
+/// 图标缓存：exe 路径串 → 图标（None 表示提取失败，避免反复尝试）。
+/// 以路径为键：同一应用多个进程共享图标，pid 复用不会串图标；无 exe 时退回 pid 键。
+static ICON_CACHE: std::sync::LazyLock<Mutex<IconCache>> =
+    std::sync::LazyLock::new(|| Mutex::new(IconCache::default()));
 
 #[cfg(target_os = "macos")]
 const ICON_PX: usize = 64; // 32pt @2x（Windows 侧按实际提取尺寸入库）
 
-/// 取进程图标（缓存命中直接返回）
+/// 缓存键：优先可执行文件路径，缺失时退回 pid
+fn cache_key(pid: u32, exe: Option<&PathBuf>) -> String {
+    match exe {
+        Some(p) => p.to_string_lossy().into_owned(),
+        None => format!("pid:{pid}"),
+    }
+}
+
+/// 取进程图标（缓存命中直接返回；缓存满按最久未用淘汰）
 pub fn app_icon(pid: u32, exe: Option<&PathBuf>) -> Option<Arc<RenderImage>> {
-    if let Some(hit) = ICON_CACHE.lock().unwrap().get(&pid) {
-        return hit.clone();
+    let key = cache_key(pid, exe);
+    let hit = {
+        let mut cache = ICON_CACHE.lock().unwrap();
+        cache.tick += 1;
+        let tick = cache.tick;
+        cache.entries.get_mut(&key).map(|e| {
+            e.last_used = tick;
+            e.icon.clone()
+        })
+    };
+    if let Some(icon) = hit {
+        return icon;
     }
     let icon = extract(pid, exe);
     let mut cache = ICON_CACHE.lock().unwrap();
-    // 防御性上限：缓存过大时整体清空（进程集合变化很快的场景）
-    if cache.len() > 512 {
-        cache.clear();
+    cache.tick += 1;
+    let tick = cache.tick;
+    if cache.entries.len() >= ICON_CACHE_MAX && !cache.entries.contains_key(&key) {
+        if let Some(oldest) = cache
+            .entries
+            .iter()
+            .min_by_key(|(_, e)| e.last_used)
+            .map(|(k, _)| k.clone())
+        {
+            cache.entries.remove(&oldest);
+        }
     }
-    cache.insert(pid, icon.clone());
+    cache.entries.insert(
+        key,
+        CacheEntry {
+            icon: icon.clone(),
+            last_used: tick,
+        },
+    );
     icon
 }
 
@@ -72,7 +124,6 @@ fn extract(pid: u32, exe: Option<&PathBuf>) -> Option<Arc<RenderImage>> {
             None => return None,
         };
         let ns_img: Retained<NSImage> = ws.iconForFile(&NSString::from_str(&path_str(&icon_source)));
-        eprintln!("[statbar] icon: pid {} 源={} 图标尺寸={:?}", pid, path_str(&icon_source), ns_img.size());
 
         // NSImage → CGImage（32pt 见方）
         let mut proposed = ns_rect_default();
@@ -81,7 +132,6 @@ fn extract(pid: u32, exe: Option<&PathBuf>) -> Option<Arc<RenderImage>> {
             None,
             None,
         );
-        eprintln!("[statbar] icon: CGImage 提取={:?}", cg_retained.is_some());
         let cg_retained = cg_retained?;
         let cg = &*cg_retained;
 
@@ -98,10 +148,11 @@ fn extract(pid: u32, exe: Option<&PathBuf>) -> Option<Arc<RenderImage>> {
             &*space as *const _ as *const c_void,
             1, // kCGImageAlphaPremultipliedLast
         );
-        if ctx_ptr.is_null() {
-            return None;
-        }
-        let ctx = &*(ctx_ptr as *const CGContext);
+        let ctx_ptr = NonNull::new(ctx_ptr.cast::<CGContext>())?;
+        // SAFETY: CGBitmapContextCreate 返回 +1 引用的上下文；
+        // CFRetained 接管所有权，任何返回路径（含 ?）都会经 Drop 释放
+        let ctx_owned = CFRetained::from_raw(ctx_ptr);
+        let ctx = &*ctx_owned;
         CGContext::set_line_cap(Some(ctx), CGLineCap::Round);
         CGContext::translate_ctm(Some(ctx), 0.0, h as f64);
         CGContext::scale_ctm(Some(ctx), 1.0, -1.0);
@@ -113,6 +164,8 @@ fn extract(pid: u32, exe: Option<&PathBuf>) -> Option<Arc<RenderImage>> {
             },
         };
         CGContext::draw_image(Some(ctx), rect, Some(cg));
+        // 先释放位图上下文再做像素后处理（buf 由 Vec 持有，生命周期不受影响）
+        drop(ctx_owned);
 
         // 预乘 alpha → 直通 alpha（image crate 需要）
         for px in buf.chunks_exact_mut(4) {

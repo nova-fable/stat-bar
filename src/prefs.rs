@@ -2,6 +2,9 @@
 //! 后端按平台：macOS 走 NSUserDefaults；Windows 走 %APPDATA% 下的键值文本文件。
 //! 公开接口在两个平台上完全一致。
 
+#[cfg(any(target_os = "windows", test))]
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use crate::fmt::SpeedUnit;
@@ -149,6 +152,27 @@ mod imp {
     }
 }
 
+/// 解析键值文本：每行 `key=value`，忽略不含 `=` 的行，键与值两端去空白；
+/// 重复键由后出现的覆盖先出现的（与 Windows 持久化文件格式兼容）
+#[cfg(any(target_os = "windows", test))]
+fn parse_kv_text(text: &str) -> HashMap<String, String> {
+    text.lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect()
+}
+
+/// 序列化键值对：按键名排序、每行 `key=value`、无尾随换行
+#[cfg(any(target_os = "windows", test))]
+fn serialize_kv_map(map: &HashMap<String, String>) -> String {
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort();
+    keys.iter()
+        .map(|k| format!("{}={}", k, map[*k]))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Windows 后端：%APPDATA%\StatBar\prefs.txt 键值文本（每行 key=value），
 /// 全量读改写，值量极少（4 个键）无需引入序列化依赖
 #[cfg(target_os = "windows")]
@@ -170,13 +194,11 @@ mod imp {
         let Ok(text) = std::fs::read_to_string(p) else {
             return HashMap::new();
         };
-        text.lines()
-            .filter_map(|line| line.split_once('='))
-            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
-            .collect()
+        super::parse_kv_text(&text)
     }
 
-    /// 写回全部键值对
+    /// 写回全部键值对：先写同目录临时文件再 rename 原子替换，
+    /// 写到一半崩溃 / 断电不会把旧配置截断成空文件
     fn write_map(map: &HashMap<String, String>) {
         let Some(p) = path() else {
             return;
@@ -184,14 +206,16 @@ mod imp {
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut keys: Vec<&String> = map.keys().collect();
-        keys.sort();
-        let text = keys
-            .iter()
-            .map(|k| format!("{}={}", k, map[*k]))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let _ = std::fs::write(p, text);
+        let text = super::serialize_kv_map(map);
+        // 同目录临时文件（rename 跨卷会退化，放同目录最稳）；pid 后缀避免并发实例互踩
+        let tmp = p.with_extension(format!("tmp{}", std::process::id()));
+        if std::fs::write(&tmp, text).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+        if std::fs::rename(&tmp, &p).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 
     fn get(key: &str) -> Option<String> {
@@ -257,8 +281,11 @@ mod imp {
     }
 
     pub(super) fn save_skin(base: i64, alpha: f64) {
-        set(super::KEY_SKIN_BASE, base.to_string());
-        set(super::KEY_SKIN_ALPHA, format!("{alpha:.4}"));
+        // 单次读改写：底色与透明度一起落盘，只写一次文件
+        let mut map = read_map();
+        map.insert(super::KEY_SKIN_BASE.to_string(), base.to_string());
+        map.insert(super::KEY_SKIN_ALPHA.to_string(), format!("{alpha:.4}"));
+        write_map(&map);
     }
 
     pub(super) fn save_theme_choice(index: i64) {
@@ -344,9 +371,18 @@ pub fn set_status_items(items: StatusItems) {
     imp::save_status_items(items.0 as i64);
 }
 
-/// 阈值告警通知是否开启
+/// CLI 采样模式（--dump-json）下抑制系统通知派发：设置照常读取、告警照常判定，
+/// 但不弹出系统通知（投递开关在 `alert::observe_tick` 经 `alerts_on` 检查）
+static ALERT_DELIVERY_SUPPRESSED: AtomicBool = AtomicBool::new(false);
+
+/// 抑制告警系统通知派发（仅 CLI 进程调用，不落盘、不改变用户设置）
+pub(crate) fn suppress_alert_delivery() {
+    ALERT_DELIVERY_SUPPRESSED.store(true, Ordering::Relaxed);
+}
+
+/// 阈值告警通知是否开启（CLI 模式下恒为 false，仅影响派发不影响判定）
 pub fn alerts_on() -> bool {
-    *ALERTS_ON.lock().unwrap()
+    !ALERT_DELIVERY_SUPPRESSED.load(Ordering::Relaxed) && *ALERTS_ON.lock().unwrap()
 }
 
 /// 设置并持久化告警通知开关
@@ -486,4 +522,40 @@ fn unpack_base(v: i64) -> [f32; 3] {
         ((v >> 8) & 0xff) as f32 / 255.0,
         (v & 0xff) as f32 / 255.0,
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kv_text_parsing_trims_and_ignores_garbage_lines() {
+        let m = parse_kv_text(" skinBase = 0x112233 \n\nnot-a-pair\nskinAlpha=0.8200\nskinBase=42");
+        assert_eq!(m.get("skinBase").map(String::as_str), Some("42"));
+        assert_eq!(m.get("skinAlpha").map(String::as_str), Some("0.8200"));
+        assert_eq!(m.len(), 2);
+    }
+
+    #[test]
+    fn kv_text_serialization_is_sorted_and_round_trips() {
+        let mut m = HashMap::new();
+        m.insert("b".to_string(), "2".to_string());
+        m.insert("a".to_string(), "1".to_string());
+        assert_eq!(serialize_kv_map(&m), "a=1\nb=2");
+        assert_eq!(parse_kv_text(&serialize_kv_map(&m)), m);
+        assert_eq!(serialize_kv_map(&HashMap::new()), "");
+    }
+
+    #[test]
+    fn status_items_never_allow_empty_mask() {
+        let all_off = StatusItems::DEFAULT;
+        let mut left = all_off;
+        for k in StatusKind::ALL {
+            if let Some(next) = left.with(k, false) {
+                left = next;
+            }
+        }
+        assert!(left.enabled().next().is_some());
+        assert_eq!(StatusItems::DEFAULT.enabled().count(), 3);
+    }
 }

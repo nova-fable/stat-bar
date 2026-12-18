@@ -43,9 +43,26 @@ pub fn run_value(exe: &str) -> String {
     format!("\"{exe}\"")
 }
 
-/// 当前是否已设置开机自启
+/// 开机自启状态缓存：设置页每 2s 重绘会查询，Windows 上是一次注册表访问，
+/// 缓存避免高频查询；`set_enabled` 成功后自动更新，外部手动改动可用 `refresh_cache` 刷新
+static ENABLED_CACHE: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+
+/// 当前是否已设置开机自启（带缓存；外部改动后用 `refresh_cache` 同步）
 pub fn is_enabled() -> bool {
-    imp::is_enabled()
+    let cached = *ENABLED_CACHE.lock().unwrap();
+    if let Some(v) = cached {
+        return v;
+    }
+    let v = imp::is_enabled();
+    *ENABLED_CACHE.lock().unwrap() = Some(v);
+    v
+}
+
+/// 重新探测并刷新缓存（用户可能在应用外手动改过注册表 / LaunchAgent 文件）
+pub fn refresh_cache() -> bool {
+    let v = imp::is_enabled();
+    *ENABLED_CACHE.lock().unwrap() = Some(v);
+    v
 }
 
 /// 设置或取消开机自启（指向当前可执行文件）
@@ -54,7 +71,9 @@ pub fn set_enabled(on: bool) -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .to_string_lossy()
         .into_owned();
-    imp::set_enabled(on, &exe)
+    imp::set_enabled(on, &exe)?;
+    *ENABLED_CACHE.lock().unwrap() = Some(on);
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -117,7 +136,13 @@ mod imp {
     }
 
     pub fn set_enabled(on: bool, exe: &str) -> Result<(), String> {
-        let key = open(KEY_SET_VALUE).ok_or("无法打开 Run 注册表项")?;
+        let key = open(KEY_SET_VALUE).ok_or_else(|| {
+            crate::i18n::tr(
+                "无法打开 Run 注册表项",
+                "Failed to open the Run registry key",
+            )
+            .to_string()
+        })?;
         let result = if on {
             let wide: Vec<u16> = super::run_value(exe)
                 .encode_utf16()
@@ -126,15 +151,23 @@ mod imp {
             let bytes =
                 unsafe { std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2) };
             let rc = unsafe { RegSetValueExW(key, VALUE, Some(0), REG_SZ, Some(bytes)) };
-            (rc == ERROR_SUCCESS)
-                .then_some(())
-                .ok_or_else(|| format!("写入注册表失败：{}", rc.0))
+            (rc == ERROR_SUCCESS).then_some(()).ok_or_else(|| {
+                format!(
+                    "{}{}",
+                    crate::i18n::tr("写入注册表失败：", "Failed to write registry value: "),
+                    rc.0
+                )
+            })
         } else {
             let rc = unsafe { RegDeleteValueW(key, VALUE) };
             if rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND {
                 Ok(())
             } else {
-                Err(format!("删除注册表值失败：{}", rc.0))
+                Err(format!(
+                    "{}{}",
+                    crate::i18n::tr("删除注册表值失败：", "Failed to delete registry value: "),
+                    rc.0
+                ))
             }
         };
         unsafe { RegCloseKey(key) };

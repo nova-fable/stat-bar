@@ -13,18 +13,28 @@ pub fn redraw_status() {
     crate::tray::refresh();
 }
 
-/// 操作系统版本串（设置页「系统」行）
+/// 操作系统版本串（设置页「系统」行）：进程生命周期内版本不变，读取一次后缓存
 #[cfg(target_os = "macos")]
 pub fn os_version_string() -> String {
-    objc2_foundation::NSProcessInfo::processInfo()
-        .operatingSystemVersionString()
-        .to_string()
+    use std::sync::OnceLock;
+    static OS_VERSION: OnceLock<String> = OnceLock::new();
+    OS_VERSION
+        .get_or_init(|| {
+            objc2_foundation::NSProcessInfo::processInfo()
+                .operatingSystemVersionString()
+                .to_string()
+        })
+        .clone()
 }
 
 /// 操作系统版本串（Windows：sysinfo 读真实版本号，避免 cmd 里 ver 的兼容口径）
 #[cfg(target_os = "windows")]
 pub fn os_version_string() -> String {
-    sysinfo::System::os_version().unwrap_or_else(|| "Windows".to_string())
+    use std::sync::OnceLock;
+    static OS_VERSION: OnceLock<String> = OnceLock::new();
+    OS_VERSION
+        .get_or_init(|| sysinfo::System::os_version().unwrap_or_else(|| "Windows".to_string()))
+        .clone()
 }
 
 /// 用系统默认浏览器打开链接
@@ -57,4 +67,22 @@ pub fn ui_stack_info() -> (&'static str, &'static str) {
 #[cfg(target_os = "windows")]
 pub fn ui_stack_info() -> (&'static str, &'static str) {
     ("Win32 API", "DirectX 11")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn os_version_is_non_empty_and_cached() {
+        let first = super::os_version_string();
+        let second = super::os_version_string();
+        assert!(!first.is_empty());
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn ui_stack_info_has_no_placeholder_text() {
+        let (bindings, backend) = super::ui_stack_info();
+        assert!(!bindings.is_empty());
+        assert!(!backend.is_empty());
+    }
 }
