@@ -241,8 +241,7 @@ fn refresh_menu_lang() {
 pub fn refresh() {
     refresh_menu_lang();
     let snap = sampler::snapshot();
-    let hist = sampler::hist();
-    let cpu: Vec<f32> = hist.cpu.iter().copied().collect();
+    let cpu: Vec<f32> = sampler::hist_cpu();
     let tooltip = tooltip_text(&snap);
     let tooltip_changed = LAST_TOOLTIP.with(|cell| {
         let mut slot = cell.borrow_mut();

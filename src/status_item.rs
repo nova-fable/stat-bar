@@ -534,7 +534,7 @@ fn refresh(button: &NSStatusBarButton) {
 fn paint(button: &NSStatusBarButton) {
     let snap = sampler::snapshot();
     let items = prefs::status_items();
-    let cpu_hist: Vec<f32> = sampler::hist().cpu.iter().copied().collect();
+    let cpu_hist: Vec<f32> = sampler::hist_cpu();
     if let Some(img) = status_item_image(&cpu_hist, &snap, items) {
         button.setImage(Some(&img));
         button.setImagePosition(NSCellImagePosition::ImageOnly);
